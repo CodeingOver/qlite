@@ -42,7 +42,6 @@ env:
 
 jobs:
   build:
-    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     outputs:
       name: ${{ steps.package.outputs.name }}
@@ -51,15 +50,16 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # Test and beta pushes: the pre-release's version goes into Cargo.toml and Cargo.lock
-      # before the build, so the exe reports it. Release tags are read anonymously (public repo).
+      # before the build, so the exe reports it.
       - name: Work out the pre-release version
         if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/beta'
         run: |
           ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          newest="$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY.git" 'v*' \
-            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n1)"
+          newest="$(git tag -l 'v*' \
+            | sed -n 's|^v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n1)"
           if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$ver" "$newest" | sort -V | tail -n1)" = "$newest" ]; then
             IFS=. read -r major minor patch <<< "$newest"
             ver="$major.$minor.$((patch + 1))"
@@ -137,7 +137,6 @@ jobs:
   # fresh each run). Runs beside the build; a release or pre-release waits for it, so a
   # vulnerable crate stops publishing. tools/vuln_check.py also checks pdfium.dll before releases.
   audit:
-    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -233,7 +232,7 @@ jobs:
 
   publish:
     needs: [build, audit]
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'DavidMoffatt-web/qlite'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -276,7 +275,7 @@ jobs:
     needs: [build, audit]
     if: >-
       (github.ref == 'refs/heads/test' || github.ref == 'refs/heads/beta') &&
-      github.repository == 'DavidMoffatt-web/qlite' && needs.build.outputs.pre != ''
+      needs.build.outputs.pre != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
