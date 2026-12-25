@@ -130,14 +130,6 @@ const ADMIN_TABS: [&str; 5] = ["General", "File types", "File managers", "Advanc
 const FREE: usize = 2;
 const USERS_CHOOSE: &str = "Users choose";
 
-// Messages from the update threads (`super::update`), each carrying a boxed value.
-/// A `Result<Version, String>`: the newest published version.
-const WM_CHECKED: u32 = WM_APP + 1;
-/// A `String`: what Update now is doing.
-const WM_UPDATE_STATUS: u32 = WM_APP + 2;
-/// An `update::Outcome`.
-const WM_UPDATED: u32 = WM_APP + 3;
-
 /// What each `[types]` name is called here, in the order shown (two columns, across).
 /// The update channels, in the order the About tab's list shows them.
 const CHANNEL_LABELS: [(Channel, &str); 3] =
@@ -152,7 +144,6 @@ fn opt_in_apps() -> impl Iterator<Item = FileManager> {
 
 const ADMIN_NOTE: &str = "Some settings are set by your administrator.";
 const ALL_ADMIN_NOTE: &str = "These settings are set by your administrator.";
-const MANAGED: &str = "Updates are managed by your administrator.";
 
 const KEY_HINT: &str = "Click the box, then press a key such as Ctrl+Space or F3.";
 const KEY_LISTENING: &str = "Press the key or combination you want (Tab leaves the box).";
@@ -223,32 +214,13 @@ fn is_admin() -> bool {
     with(|s| s.admin.is_some()).unwrap_or(false)
 }
 
-/// The About tab's state: what the update jobs have found and are doing.
+/// The About tab's state.
 struct About {
-    /// The newest published version, once a check has found it.
-    latest: Option<Version>,
-    busy: Busy,
     /// A Microsoft Store copy: the Store updates it.
     packaged: bool,
-    /// Update now found qlite's folder or name not one it can replace.
-    cant_update: bool,
-    /// The version this window's qlite was just updated from, until the open-time check
-    /// has reported.
-    updated_from: Option<Version>,
-    /// The administrator turned update checks off: nothing here goes online.
-    managed: bool,
     /// A shared copy (its folder isn't the user's to change) and a user who is an
     /// administrator: "Update for everyone" opens the elevated update window.
     for_everyone: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Busy {
-    Idle,
-    Checking,
-    Updating,
-    /// Updated: this window still runs the old version, so it offers nothing more.
-    Done,
 }
 
 thread_local! {
@@ -294,10 +266,8 @@ pub fn run(updated_from: Option<&str>) {
         let path = qlite::settings::default_path();
         let loaded = super::load_settings();
         let (saved, locked) = (loaded.settings, loaded.locked);
-        let managed = locked.contains(&("updates", "check")) && !saved.update_check;
         let startup_saved = tray::startup_on();
         let everyone_starts = !startup_saved && tray::machine_startup().is_some();
-        let check_on_open = saved.update_check;
         let for_everyone = everyone_offer();
 
         let Some((main, dpi)) = open_main(hinst, CLASS, w!("qlite settings"), saved.theme) else { return };
@@ -319,7 +289,7 @@ pub fn run(updated_from: Option<&str>) {
             font: HFONT::default(),
             dpi,
             loading: true,
-            about: About { latest: None, busy: Busy::Idle, packaged: update::packaged(), cant_update: false, updated_from: None, managed, for_everyone },
+            about: About { packaged: update::packaged(), for_everyone },
             locked_ids: lock_ids(&locked),
             locked,
         };
@@ -331,7 +301,7 @@ pub fn run(updated_from: Option<&str>) {
         if updated_from.is_some() {
             select_tab(4);
         }
-        about_start(check_on_open, updated_from);
+        about_start(updated_from);
         let _ = ShowWindow(main, SW_SHOW);
         let _ = SetForegroundWindow(main);
 
@@ -664,12 +634,10 @@ unsafe fn build(hinst: HINSTANCE) {
         if Version::current().is_some_and(Version::is_pre) {
             button(about, ID_FEEDBACK, "Send feedback", (302, 280, 144, 28));
         }
-        // An administrator on a shared copy: in Update now's place (Check now's too, when checks
-        // are off), since a user's own update can't change a shared folder.
-        let (managed, everyone) = with(|s| (s.about.managed, s.about.for_everyone)).unwrap_or_default();
+        // An administrator on a shared copy can open the elevated admin window here.
+        let everyone = with(|s| s.about.for_everyone).unwrap_or(false);
         if everyone {
-            let x = if managed { 22 } else { 142 };
-            let b = button(about, ID_FOREVERYONE, "Administer for everyone...", (x, 118, 190, 28));
+            let b = button(about, ID_FOREVERYONE, "Administer for everyone...", (22, 118, 190, 28));
             // The UAC shield on the button (BCM_SETSHIELD): it asks for administrator rights.
             SendMessageW(b, 0x160C, WPARAM(0), LPARAM(1));
             note(about, ID_EVERYONENOTE, "Updates, settings and test builds for every user here. Settings closes.", (22, 152, 424, 20));
@@ -677,7 +645,7 @@ unsafe fn build(hinst: HINSTANCE) {
         note(
             about,
             ID_NETNOTE,
-            "The only time qlite uses the network is the check above: a plain request to github.com when Settings opens, or when you press Check now. Untick it to switch that off.",
+            "Offline build: qlite never makes network requests.",
             (22, 316, 424, 58),
         );
 
@@ -767,10 +735,6 @@ fn enable(id: i32, on: bool) {
     let locked = with(|s| s.locked_ids.iter().any(|(i, _)| *i == id)).unwrap_or(false);
     unsafe {
         let _ = EnableWindow(item(id), on && !locked);
-    }
-    // Update now follows whether there is something to apply.
-    if id == ID_APPLY {
-        about_refresh();
     }
 }
 
@@ -1158,18 +1122,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 SetBkMode(dc, TRANSPARENT);
                 LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
             }
-            WM_CHECKED => {
-                about_checked(*Box::from_raw(lparam.0 as *mut Result<Version, String>));
-                LRESULT(0)
-            }
-            WM_UPDATE_STATUS => {
-                about_status(&Box::from_raw(lparam.0 as *mut String), false);
-                LRESULT(0)
-            }
-            WM_UPDATED => {
-                about_updated(*Box::from_raw(lparam.0 as *mut update::Outcome), hwnd);
-                LRESULT(0)
-            }
             WM_DPICHANGED => {
                 with(|s| s.dpi = (wparam.0 & 0xffff) as u32);
                 let r = &*(lparam.0 as *const RECT);
@@ -1182,8 +1134,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 theme::title_bar(hwnd, theme::resolve(choice));
                 LRESULT(0)
             }
-            // Not while qlite's files are being replaced.
-            WM_CLOSE if updating() => LRESULT(0),
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -1198,25 +1148,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
 }
 
 fn command(hwnd: HWND, id: i32, code: u32) {
-    if updating() && matches!(id, ID_OK | ID_CANCEL | ID_APPLY) {
-        return;
-    }
     match id {
-        ID_CHECKNOW => about_check(),
-        ID_UPDATENOW => about_update(),
-        ID_NOTES => {
-            let url = with(|s| s.about.latest).flatten().map_or_else(|| upd::LATEST_URL.to_string(), Version::release_page);
-            update::open_url(&url);
-        }
+        ID_NOTES => update::open_url(upd::LATEST_URL),
         ID_LICENCES => update::open_url(upd::LICENCES_URL),
         ID_FEEDBACK => update::open_url(&upd::feedback_url()),
-        // A new channel asks again at once, so the line says what that channel offers.
-        ID_CHANNEL if code == CBN_SELCHANGE => {
-            changed();
-            if !with(|s| s.loading || s.about.busy != Busy::Idle || s.about.packaged || s.admin.is_some()).unwrap_or(true) {
-                about_check();
-            }
-        }
+        ID_CHANNEL if code == CBN_SELCHANGE => changed(),
         // The update window takes over: this window belongs to the version it replaces, so it
         // closes (unless it holds changes not yet applied) rather than go on showing it.
         ID_FOREVERYONE => {
@@ -1311,10 +1247,6 @@ fn command(hwnd: HWND, id: i32, code: u32) {
     }
 }
 
-fn updating() -> bool {
-    with(|s| s.about.busy == Busy::Updating).unwrap_or(false)
-}
-
 fn show(id: i32, on: bool) {
     unsafe {
         let _ = ShowWindow(item(id), if on { SW_SHOW } else { SW_HIDE });
@@ -1335,60 +1267,27 @@ fn about_status(text: &str, error: bool) {
     }
 }
 
-/// The update buttons, from what the checks and the update have found.
+/// Hides online update controls in this offline build.
 fn about_refresh() {
     if is_admin() {
         return;
     }
-    let Some((latest, busy, packaged, cant, managed)) = with(|s| (s.about.latest, s.about.busy, s.about.packaged, s.about.cant_update, s.about.managed)) else { return };
-    let everyone = with(|s| s.about.for_everyone).unwrap_or(false);
-    if managed {
-        for id in [ID_CHECKNOW, ID_UPDATENOW, ID_UPDNOTE, ID_UPDCHECK, ID_CHANNEL, ID_CHANNELLABEL] {
-            show(id, false);
-        }
-        return;
+    for id in [ID_CHECKNOW, ID_UPDATENOW, ID_UPDNOTE, ID_UPDCHECK, ID_CHANNEL, ID_CHANNELLABEL] {
+        show(id, false);
     }
-    // A user's own update can't change a shared copy: the administrator's button stands in.
-    let available = latest.is_some_and(upd::is_newer) && !cant && !everyone;
-    let idle = busy == Busy::Idle;
-    for id in [ID_CHECKNOW, ID_UPDCHECK, ID_CHANNEL, ID_CHANNELLABEL] {
-        show(id, !packaged);
-    }
-    show(ID_UPDATENOW, !packaged && available);
-    show(ID_UPDNOTE, !packaged && available);
-    let pending = unapplied();
-    set_text(item(ID_UPDNOTE), if pending { "Apply or cancel your changes first." } else { "Open previews will close." });
-    enable(ID_CHECKNOW, idle);
-    enable(ID_UPDATENOW, idle && !pending);
-    enable(ID_UPDCHECK, busy != Busy::Updating);
-    enable(ID_CHANNEL, busy != Busy::Updating);
 }
 
-/// The channel the About tab's list shows (saved or not): what Check now asks about.
-fn shown_channel() -> Channel {
-    let sel = unsafe { SendMessageW(item(ID_CHANNEL), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-    usize::try_from(sel).ok().and_then(|i| CHANNEL_LABELS.get(i)).map_or(Channel::Stable, |(c, _)| *c)
-}
-
-/// Sets the About tab up when the window opens, checking at once if the setting says to.
-fn about_start(check_on_open: bool, updated_from: Option<Version>) {
-    if managed() {
-        about_status(MANAGED, false);
-        set_text(item(ID_NETNOTE), "Your administrator has turned update checks off, so qlite doesn't use the network.");
-        about_refresh();
-    } else if with(|s| s.about.packaged).unwrap_or(false) {
+/// Sets the About tab up when the window opens without making any network requests.
+fn about_start(updated_from: Option<Version>) {
+    if with(|s| s.about.packaged).unwrap_or(false) {
         about_status("Updates come from the Microsoft Store.", false);
-        about_refresh();
-    } else if check_on_open {
-        with(|s| s.about.updated_from = updated_from);
-        about_check();
     } else if let Some(from) = updated_from {
         about_status(&upd::updated_text(from), false);
-        about_refresh();
     } else {
-        about_status("Not checked. Press Check now to look for a newer version.", false);
-        about_refresh();
+        about_status("Online update checks are disabled in this offline build.", false);
     }
+    set_text(item(ID_NETNOTE), "Offline build: qlite never makes network requests.");
+    about_refresh();
 }
 
 /// Whether to offer "Update for everyone": not a Store copy, a user who is an administrator
@@ -1402,79 +1301,10 @@ fn everyone_offer() -> bool {
     shared == Some(true)
 }
 
-/// Whether the administrator's file turned update checks off.
-fn managed() -> bool {
-    with(|s| s.about.managed).unwrap_or(false)
-}
-
-fn about_check() {
-    if managed() {
-        return;
-    }
-    let Some(main) = with(|s| {
-        s.about.busy = Busy::Checking;
-        s.main
-    }) else {
-        return;
-    };
-    about_status("Checking for updates...", false);
-    about_refresh();
-    update::spawn_check(main, WM_CHECKED, shown_channel());
-}
-
-fn about_checked(result: Result<Version, String>) {
-    let (cant, updated) = with(|s| {
-        s.about.busy = Busy::Idle;
-        if let Ok(v) = &result {
-            s.about.latest = Some(*v);
-        }
-        (s.about.cant_update, s.about.updated_from.take())
-    })
-    .unwrap_or((false, None));
-    let (text, error) = upd::checked_text(&result, updated, cant);
-    about_status(&text, error);
-    about_refresh();
-}
-
-fn about_update() {
-    if managed() {
-        return;
-    }
-    let Some((main, latest)) = with(|s| (s.main, s.about.latest)) else { return };
-    let Some(version) = latest.filter(|v| upd::is_newer(*v)) else { return };
-    with(|s| s.about.busy = Busy::Updating);
-    about_status("Starting the update...", false);
-    about_refresh();
-    // The new Helper starts with the flag this window got from the old one.
-    let debug = qlite::cli::debug_flag(&std::env::args().skip(1).collect::<Vec<_>>());
-    update::spawn_install(main, version, debug, WM_UPDATE_STATUS, WM_UPDATED);
-}
-
-fn about_updated(outcome: update::Outcome, main: HWND) {
-    use update::Outcome::*;
-    let latest = with(|s| s.about.latest).flatten();
-    let (busy, text, error) = match outcome {
-        Restarted => {
-            // The new Helper is up; this window belongs to the old version.
-            unsafe {
-                let _ = DestroyWindow(main);
-            }
-            return;
-        }
-        NoHelper => (Busy::Done, "Updated. The new version starts the next time you run qlite.exe.".to_string(), false),
-        HelperStuck => (Busy::Done, "Updated, but the old qlite didn't close. Choose Exit in its tray menu, then run qlite.exe again.".to_string(), true),
-        OtherCopy => (Busy::Done, "Updated this copy. The qlite that's running is from another folder, so it keeps its own version.".to_string(), false),
-        Nothing(text) => (Busy::Idle, text, false),
-        CantUpdateHere => {
-            with(|s| s.about.cant_update = true);
-            let from = latest.map_or_else(|| upd::LATEST_URL.trim_start_matches("https://").to_string(), upd::release_text);
-            (Busy::Idle, format!("Can't update here. Download it from {from}"), true)
-        }
-        Failed(why) => (Busy::Idle, format!("The update didn't finish: {why}"), true),
-    };
-    with(|s| s.about.busy = busy);
-    about_status(&text, error);
-    about_refresh();
+/// The channel selected in the About tab's hidden list (preserved when saving settings).
+fn shown_channel() -> Channel {
+    let sel = unsafe { SendMessageW(item(ID_CHANNEL), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    usize::try_from(sel).ok().and_then(|i| CHANNEL_LABELS.get(i)).map_or(Channel::Stable, |(c, _)| *c)
 }
 
 fn held_mods() -> Modifiers {
@@ -1628,7 +1458,7 @@ pub fn run_admin() {
             font: HFONT::default(),
             dpi,
             loading: true,
-            about: About { latest: None, busy: Busy::Idle, packaged: false, cant_update: false, updated_from: None, managed: false, for_everyone: false },
+            about: About { packaged: false, for_everyone: false },
             locked_ids: Vec::new(),
             locked: Vec::new(),
             admin: Some(Admin { before, key_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),

@@ -291,9 +291,8 @@ fn item(main: HWND, id: i32) -> HWND {
 fn refresh(main: HWND) {
     unsafe {
         let idle = !busy() && super::trust::elevated();
-        for id in [ID_GITHUB, ID_ZIP] {
-            let _ = EnableWindow(item(main, id), idle);
-        }
+        let _ = EnableWindow(item(main, ID_GITHUB), false);
+        let _ = EnableWindow(item(main, ID_ZIP), idle);
         let _ = EnableWindow(item(main, ID_ROLLBACK), idle && has_previous());
         let _ = EnableWindow(item(main, ID_CLOSE), !busy());
         let locked = locked();
@@ -303,7 +302,7 @@ fn refresh(main: HWND) {
         let _ = EnableWindow(item(main, ID_SETTINGS), super::trust::elevated());
         let test_there = test_folder().is_some_and(|d| d.join("qlite.exe").is_file());
         let test_ok = test_allowed(locked);
-        let _ = EnableWindow(item(main, ID_TESTUPDATE), idle && test_ok);
+        let _ = EnableWindow(item(main, ID_TESTUPDATE), false);
         let _ = EnableWindow(item(main, ID_TESTROLLBACK), idle && test_ok && test_there && test_folder().is_some_and(|d| d.join("qlite.exe.old").is_file()));
         for id in [ID_TESTCHANNEL, ID_TESTUSERS, ID_TESTSAVE] {
             let _ = EnableWindow(item(main, id), super::trust::elevated());
