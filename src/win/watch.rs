@@ -20,7 +20,7 @@ use std::{
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
         Storage::FileSystem::{
             CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
             FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
@@ -46,15 +46,13 @@ impl Watch {
         let dir = path.parent()?;
         let name: Vec<u16> = path.file_name()?.to_string_lossy().to_lowercase().encode_utf16().collect();
         // Through file access: a contained Viewer can't open the folder by name.
-        let handle = qlite::documents::file_access::open_folder(dir)
-            .ok()
-            .map(|f| HANDLE(std::os::windows::io::IntoRawHandle::into_raw_handle(f)))?;
+        let dir_file = qlite::documents::file_access::open_folder(dir).ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
-        let (hwnd, handle) = (hwnd.0 as isize, handle.0 as isize);
+        let hwnd = hwnd.0 as isize;
         let thread = std::thread::Builder::new()
             .stack_size(64 * 1024)
-            .spawn(move || watch(HWND(hwnd as *mut _), HANDLE(handle as *mut _), &name, &thread_stop))
+            .spawn(move || watch(HWND(hwnd as *mut _), dir_file, &name, &thread_stop))
             .ok()?;
         Some(Watch { thread, stop })
     }
@@ -86,7 +84,8 @@ pub(super) fn open_dir(dir: &Path) -> Option<HANDLE> {
     .ok()
 }
 
-fn watch(hwnd: HWND, dir: HANDLE, name: &[u16], stop: &AtomicBool) {
+fn watch(hwnd: HWND, dir_file: std::fs::File, name: &[u16], stop: &AtomicBool) {
+    let dir = HANDLE(dir_file.as_raw_handle());
     // u32-aligned, as FILE_NOTIFY_INFORMATION needs.
     let mut buf = [0u32; 1024];
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
@@ -113,21 +112,25 @@ fn watch(hwnd: HWND, dir: HANDLE, name: &[u16], stop: &AtomicBool) {
             break;
         }
     }
-    unsafe {
-        let _ = CloseHandle(dir);
-    }
+    drop(dir_file);
 }
 
 /// Whether any record in the buffer names the file (case-insensitively, as Windows does).
 pub(super) fn names_file(buf: &[u32], len: usize, name: &[u16]) -> bool {
+    let len = len.min(std::mem::size_of_val(buf));
     let base = buf.as_ptr() as *const u8;
     let mut offset = 0usize;
+    let header_name_off = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
     loop {
-        if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > len {
+        if offset % 4 != 0 || offset.checked_add(std::mem::size_of::<FILE_NOTIFY_INFORMATION>()).is_none_or(|e| e > len) {
             return false;
         }
         let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
-        let chars = info.FileNameLength as usize / 2;
+        let byte_len = info.FileNameLength as usize;
+        if offset.checked_add(header_name_off).and_then(|o| o.checked_add(byte_len)).is_none_or(|e| e > len) {
+            return false;
+        }
+        let chars = byte_len / 2;
         let units = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), chars) };
         if String::from_utf16_lossy(units).to_lowercase().encode_utf16().eq(name.iter().copied()) {
             return true;
@@ -135,6 +138,10 @@ pub(super) fn names_file(buf: &[u32], len: usize, name: &[u16]) -> bool {
         if info.NextEntryOffset == 0 {
             return false;
         }
-        offset += info.NextEntryOffset as usize;
+        let Some(next) = offset.checked_add(info.NextEntryOffset as usize) else { return false };
+        if next <= offset {
+            return false;
+        }
+        offset = next;
     }
 }

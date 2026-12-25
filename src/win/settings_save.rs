@@ -32,7 +32,7 @@ pub fn save(change: Change) {
     }
     // No Helper to tell the other Previews (it does when there is one): tell them here.
     if let (Change::View(..), Some(data)) = (&change, save_message(&change)) {
-        for hwnd in super::instance::viewer_window().into_iter().chain(super::instance::pinned_windows()) {
+        for hwnd in super::instance::our_viewer_window().into_iter().chain(super::instance::our_pinned_windows()) {
             super::instance::send(hwnd, VIEW, Some(Path::new(&data)));
         }
     }

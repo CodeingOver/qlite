@@ -789,11 +789,22 @@ fn only_permissions_for_other_users_make_an_admin_item_changeable() {
     // The administrator who made it keeps full control under their own name: still closed.
     let creator = [ace(true, false, 0x1F01FF, "S-1-5-32-544"), ace(true, false, 0x1F01FF, "S-1-5-21-1-2-3-500"), ace(true, false, 0x1200A9, "S-1-5-32-545")];
     assert!(!others_may_change(Some(creator)));
-    // Users may write, append, change permissions or take ownership: open.
-    for mask in [0x2, 0x4, 0x4_0000, 0x8_0000, 0x1000_0000, 0x4000_0000, 0x1301BF] {
+    // Users may write, append, delete, write metadata, change permissions or take ownership: open.
+    for mask in [0x2, 0x4, 0x10, 0x40, 0x100, 0x1_0000, 0x4_0000, 0x8_0000, 0x1000_0000, 0x4000_0000, 0x1301BF] {
         assert!(others_may_change(Some([ace(true, false, mask, "S-1-5-32-545")])), "{mask:#x}");
     }
-    for sid in ["S-1-1-0", "S-1-5-11", "S-1-5-4", "S-1-5-7", "S-1-5-32-546"] {
+    for sid in [
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-4",
+        "S-1-5-7",
+        "S-1-5-13",
+        "S-1-5-32-546",
+        "S-1-5-32-547",
+        "S-1-5-32-555",
+        "S-1-15-2-1",
+        "S-1-5-21-1-2-3-513",
+    ] {
         assert!(others_may_change(Some([ace(true, false, 0x2, sid)])), "{sid}");
     }
     // Only passed on to new items, or a deny entry: doesn't count.

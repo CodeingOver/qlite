@@ -265,26 +265,41 @@ impl HevcDecoder {
             let (w, h) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
             let buf = sample.ConvertToContiguousBuffer()?;
             let planes = |base: *const u8, len: usize, pitch: usize| {
+                if base.is_null() || len == 0 {
+                    return None;
+                }
                 let all = std::slice::from_raw_parts(base, len);
-                let (y, uv) = all.split_at((pitch * h).min(len));
-                Planes { y, y_stride: pitch, uv, uv_stride: pitch, width: w, height: h, wide }
+                let y_bytes = pitch.saturating_mul(h).min(len);
+                let (y, uv) = all.split_at(y_bytes);
+                Some(Planes { y, y_stride: pitch, uv, uv_stride: pitch, width: w, height: h, wide })
             };
             if let Ok(b2) = buf.cast::<IMF2DBuffer2>() {
                 let (mut scan0, mut pitch, mut start, mut len) = (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
                 b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len)?;
-                if pitch > 0 {
-                    let len = (len as usize).saturating_sub(scan0.offset_from(start) as usize);
-                    use_planes(planes(scan0, len, pitch as usize));
+                if pitch > 0 && !scan0.is_null() && !start.is_null() && scan0 >= start {
+                    let off = (scan0 as usize).saturating_sub(start as usize);
+                    let avail = (len as usize).saturating_sub(off);
+                    if let Some(p) = planes(scan0, avail, pitch as usize) {
+                        use_planes(p);
+                    }
                 }
                 b2.Unlock2D()?;
                 if pitch > 0 {
                     return Ok(());
                 }
             }
-            let stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(w * if wide { 2 } else { 1 }, |s| s as i32 as usize);
+            let min_stride = w.saturating_mul(if wide { 2 } else { 1 });
+            let stride = t
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .ok()
+                .map(|s| (s as i32).unsigned_abs() as usize)
+                .filter(|&s| s >= min_stride)
+                .unwrap_or(min_stride);
             let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
             buf.Lock(&mut p, None, Some(&mut len))?;
-            use_planes(planes(p, len as usize, stride));
+            if let Some(pl) = planes(p, len as usize, stride) {
+                use_planes(pl);
+            }
             buf.Unlock()
         }
     }

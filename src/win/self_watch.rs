@@ -138,7 +138,7 @@ fn run(exit: fn(), started: FileId) {
 /// one): waits for every Preview to close, starts it as a restarted Helper and calls `exit`
 /// once it is up. False, logged, if it couldn't (this Helper carries on).
 pub fn hand_over(exe: &Path, exit: fn()) -> bool {
-    while instance::viewer_window().is_some() || !instance::pinned_windows().is_empty() {
+    while instance::our_viewer_window().is_some() || !instance::our_pinned_windows().is_empty() {
         std::thread::sleep(BUSY_WAIT);
     }
     let Some(new) = look(exe) else { return false };
@@ -182,7 +182,7 @@ fn due(exe: &Path, started: &FileId, failed: Option<&FileId>) -> Option<FileId> 
         if new.same_file(started) || failed == Some(&new) {
             return None;
         }
-        if instance::viewer_window().is_none() && instance::pinned_windows().is_empty() {
+        if instance::our_viewer_window().is_none() && instance::our_pinned_windows().is_empty() {
             return Some(new);
         }
         std::thread::sleep(BUSY_WAIT);

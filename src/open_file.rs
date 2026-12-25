@@ -16,19 +16,38 @@ pub const OPEN_FILE: usize = 0x716c_6f66; // "qlof"
 /// Types whose default action runs code, or hands the file to something that does. Lower
 /// case, without the dot. Windows' `AssocIsDangerous` is asked as well, in the Helper.
 const PROGRAMS: &[&str] = &[
-    "exe", "com", "scr", "pif", "cpl", "msc", "msi", "msp", "mst", "appx", "msix", "appxbundle", "msixbundle", "appinstaller", "bat", "cmd",
+    "exe", "com", "scr", "pif", "cpl", "msc", "msi", "msp", "mst", "msu", "appx", "msix", "appxbundle", "msixbundle", "appinstaller", "bat", "cmd",
     "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psd1", "psm1", "vb", "vbe", "vbs", "js", "jse", "ws", "wsc", "wsf", "wsh", "hta", "jar", "lnk",
-    "url", "website", "scf", "shb", "shs", "reg", "inf", "ins", "isp", "application", "appref-ms", "gadget", "settingcontent-ms", "msh", "msh1",
-    "msh2", "mshxml", "msh1xml", "msh2xml", "chm", "hlp", "dll", "ocx", "sys", "drv", "library-ms", "search-ms", "searchconnector-ms",
-    "diagcab", "xbap", "xll", "py", "pyw", "pyc", "pyo", "pl", "rb", "sh", "bash", "ade", "adp", "mde", "mdb", "accde", "grp", "crt", "der",
-    "cer", "p7b", "pfx", "iqy", "slk", "theme", "themepack", "deskthemepack", "mof", "jnlp", "vhd", "vhdx", "iso", "img",
+    "url", "website", "scf", "shb", "shs", "reg", "inf", "ins", "isp", "application", "appref-ms", "appcontent-ms", "gadget", "settingcontent-ms",
+    "msh", "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "chm", "hlp", "dll", "ocx", "sys", "drv", "library-ms", "search-ms", "searchconnector-ms",
+    "diagcab", "xbap", "xll", "py", "pyw", "pyc", "pyo", "pyz", "pyzw", "pl", "rb", "sh", "bash", "ade", "adp", "mde", "mdb", "accde", "grp", "crt",
+    "der", "cer", "p7b", "pfx", "iqy", "slk", "theme", "themepack", "deskthemepack", "mof", "jnlp", "vhd", "vhdx", "iso", "img", "rdp", "sct",
 ];
 
 /// Whether the title bar offers Open for `path`: not a program or script (by name only:
 /// nothing is read). A folder is offered: it opens in Explorer.
 pub fn offered(path: &Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => !PROGRAMS.contains(&ext.to_ascii_lowercase().as_str()),
+    let Some(raw) = path.to_str() else { return false };
+    // Refuse verbatim/device prefixes and NTFS alternate data streams (`:` past the drive).
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || raw.contains('\0') {
+        return false;
+    }
+    let after_drive = if raw.as_bytes().get(1) == Some(&b':') { &raw[2..] } else { raw };
+    if after_drive.contains(':') {
+        return false;
+    }
+    // Windows strips trailing dots and spaces when resolving names in ShellExecuteW; reject
+    // them so `evil.exe.` or `evil.exe ` can't slip past the extension check.
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    if leaf.ends_with(['.', ' ']) {
+        return false;
+    }
+    match Path::new(leaf).extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+            !ext.is_empty() && !PROGRAMS.contains(&ext.as_str())
+        }
         None => true,
     }
 }
@@ -78,5 +97,26 @@ mod tests {
         assert_eq!(parse(r"1234|docs\a.pdf"), None);
         assert_eq!(parse(r"1234|\\?\C:\a.pdf"), None);
         assert_eq!(parse("1234"), None);
+    }
+
+    #[test]
+    fn offered_refuses_ads_trailing_dots_spaces_device_paths_and_extra_programs() {
+        for no in [
+            r"C:\a\report.pdf:evil.exe",
+            r"C:\a\doc.txt:$DATA",
+            r"C:\a\evil.exe.",
+            r"C:\a\evil.exe ",
+            r"C:\a\report.pdf.",
+            r"\\?\C:\a\report.pdf",
+            r"\\.\C:\a\report.pdf",
+            r"C:\a\remote.rdp",
+            r"C:\a\script.sct",
+            r"C:\a\update.msu",
+            r"C:\a\pkg.pyz",
+            r"C:\a\pkg.pyzw",
+            r"C:\a\item.appcontent-ms",
+        ] {
+            assert!(!offered(Path::new(no)), "should refuse {no}");
+        }
     }
 }

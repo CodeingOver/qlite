@@ -127,17 +127,12 @@ pub fn preview_windows() -> Vec<HWND> {
     found
 }
 
-/// The live Preview window in this session, if any: the one Preview window not pinned.
-pub fn viewer_window() -> Option<HWND> {
-    preview_windows().into_iter().find(|&h| !is_pinned(h))
-}
-
 /// The pinned Preview windows in this session.
-pub fn pinned_windows() -> Vec<HWND> {
+fn pinned_windows() -> Vec<HWND> {
     preview_windows().into_iter().filter(|&h| is_pinned(h)).collect()
 }
 
-/// [`viewer_window`], but only a window of a process running this same qlite.exe: the one
+/// The live Preview window in this session of a process running this same qlite.exe: the one
 /// files are handed to. Any program may register a window of the Preview's class, and it
 /// would otherwise be sent every file the user selects.
 pub fn our_viewer_window() -> Option<HWND> {
@@ -259,11 +254,17 @@ pub fn send_value(hwnd: HWND, tag: usize, path: Option<&Path>) -> Result<usize, 
 /// # Safety
 /// `lparam` must be the LPARAM of a WM_COPYDATA message being handled.
 pub unsafe fn received(lparam: LPARAM) -> Option<(usize, Option<PathBuf>)> {
+    // Largest legitimate payload is COPY_TEXT (COPY_CAP UTF-8 bytes, at most 2x in UTF-16).
+    const MAX_COPYDATA_BYTES: usize = qlite::documents::select::COPY_CAP * 2 + 8192;
     let cds = (lparam.0 as *const COPYDATASTRUCT).as_ref()?;
     if cds.lpData.is_null() || cds.cbData == 0 {
         return Some((cds.dwData, None));
     }
-    let units = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
+    let bytes = cds.cbData as usize;
+    if bytes > MAX_COPYDATA_BYTES {
+        return None;
+    }
+    let units = std::slice::from_raw_parts(cds.lpData as *const u16, bytes / 2);
     Some((cds.dwData, Some(PathBuf::from(OsString::from_wide(units)))))
 }
 

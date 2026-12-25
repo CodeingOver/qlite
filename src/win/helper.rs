@@ -86,12 +86,28 @@ fn apply_hook_settings(k: &qlite::settings::HookKeys) {
 /// The settings window saved: read the file again, off the hook thread (a slow profile
 /// folder must never hold up a key press). The worker then applies what changed (see
 /// `qlite::helper`'s `SettingsLoaded`); each Preview reads the rest when it opens.
+static RELOADING: AtomicBool = AtomicBool::new(false);
+static RELOAD_AGAIN: AtomicBool = AtomicBool::new(false);
+
 fn reload_settings() {
+    RELOAD_AGAIN.store(true, Ordering::SeqCst);
+    if RELOADING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(|| {
-        let loaded = super::load_settings();
-        set_sandbox(&loaded.settings);
-        super::container::set_trusted(loaded.settings.trusted_servers.clone());
-        post(Event::SettingsLoaded(loaded));
+        loop {
+            RELOAD_AGAIN.store(false, Ordering::SeqCst);
+            let loaded = super::load_settings();
+            set_sandbox(&loaded.settings);
+            super::container::set_trusted(loaded.settings.trusted_servers.clone());
+            post(Event::SettingsLoaded(loaded));
+            if !RELOAD_AGAIN.load(Ordering::SeqCst) {
+                RELOADING.store(false, Ordering::SeqCst);
+                if !RELOAD_AGAIN.load(Ordering::SeqCst) || RELOADING.swap(true, Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
     });
 }
 
@@ -893,7 +909,7 @@ impl ViewerProcess for Win32 {
     }
 
     fn close(&mut self) -> Delivery {
-        match win_instance::viewer_window() {
+        match win_instance::our_viewer_window() {
             Some(hwnd) => {
                 win_instance::close(hwnd);
                 Delivery::Delivered
@@ -996,7 +1012,7 @@ fn push(pushed: qlite::handover::Pushed) {
 
 /// Every open Preview: the live one and the pinned ones.
 fn open_previews() -> impl Iterator<Item = HWND> {
-    win_instance::viewer_window().into_iter().chain(win_instance::pinned_windows())
+    win_instance::our_viewer_window().into_iter().chain(win_instance::our_pinned_windows())
 }
 
 impl Apply for Win32 {

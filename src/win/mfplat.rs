@@ -63,6 +63,9 @@ pub fn available() -> bool {
 unsafe fn out<T: Interface>(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<T> {
     let mut p = std::ptr::null_mut();
     call(&mut p).ok()?;
+    if p.is_null() {
+        return Err(windows::Win32::Foundation::E_POINTER.into());
+    }
     Ok(T::from_raw(p))
 }
 

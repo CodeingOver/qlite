@@ -6,9 +6,10 @@ use std::path::Path;
 
 use qlite::open_file::{self, OpenRequest, OPEN_FILE};
 use windows::{
-    core::PCWSTR,
+    core::{w, PCWSTR},
     Win32::{
         Foundation::HWND,
+        Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES},
         System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
         UI::{
             Shell::{AssocIsDangerous, ShellExecuteW},
@@ -62,23 +63,40 @@ pub fn requested(req: OpenRequest) -> bool {
 /// Opens `path` with its type's default app, on a thread of its own (starting an app can be
 /// slow), unless Windows counts the type as dangerous.
 fn spawn_open(path: std::path::PathBuf) -> bool {
+    if !open_file::offered(&path) {
+        return false;
+    }
     // ShellExecute needs more than the usual small stack.
     std::thread::Builder::new()
         .name("open-file".into())
         .stack_size(256 << 10)
         .spawn(move || unsafe {
-            let ext: Vec<u16> = match path.extension() {
-                Some(e) => format!(".{}", e.to_string_lossy()).encode_utf16().chain(Some(0)).collect(),
-                None => Vec::new(),
-            };
-            if !ext.is_empty() && AssocIsDangerous(PCWSTR(ext.as_ptr())).as_bool() {
+            let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let attrs = GetFileAttributesW(PCWSTR(file.as_ptr()));
+            if attrs == INVALID_FILE_ATTRIBUTES {
                 return;
             }
-            let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let verb = if is_dir {
+                // Always open folders with "explore" so a sibling `folder.exe` can never run.
+                w!("explore")
+            } else {
+                // Extensionless regular files can resolve to a sibling `name.exe`/`name.bat`
+                // via PATHEXT inside ShellExecuteW; require a normalized non-dangerous extension.
+                let Some(raw_ext) = path.extension().and_then(|e| e.to_str()) else { return };
+                let clean = raw_ext.trim_end_matches(['.', ' ']);
+                if clean.is_empty() {
+                    return;
+                }
+                let ext: Vec<u16> = format!(".{clean}").encode_utf16().chain(Some(0)).collect();
+                if AssocIsDangerous(PCWSTR(ext.as_ptr())).as_bool() {
+                    return;
+                }
+                PCWSTR::null()
+            };
             let dir: Vec<u16> = path.parent().map(|p| p.as_os_str().to_string_lossy().into_owned()).unwrap_or_default().encode_utf16().chain(Some(0)).collect();
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            // The type's default verb (null), as a double-click in Explorer does.
-            ShellExecuteW(None, PCWSTR::null(), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR(dir.as_ptr()), SW_SHOWNORMAL);
+            ShellExecuteW(None, verb, PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR(dir.as_ptr()), SW_SHOWNORMAL);
         })
         .is_ok()
 }

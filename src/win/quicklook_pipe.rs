@@ -14,7 +14,7 @@
 use std::{
     fs::File,
     io::Read,
-    os::windows::io::FromRawHandle,
+    os::windows::{fs::OpenOptionsExt, io::FromRawHandle},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -33,7 +33,7 @@ use windows::{
             Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
-        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND},
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, PIPE_ACCESS_INBOUND, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT},
         System::{
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE},
@@ -84,7 +84,12 @@ fn poke() {
         if !HOLDING.load(Ordering::SeqCst) || WANTED.load(Ordering::SeqCst) {
             return;
         }
-        if std::fs::OpenOptions::new().write(true).open(name).is_ok() {
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0)
+            .open(name)
+            .is_ok()
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -145,7 +150,11 @@ fn listen() {
 /// its maker's account write to it, so a pipe this user can't open is someone else's too.
 fn held_elsewhere() -> bool {
     let Some(name) = name() else { return false };
-    match std::fs::OpenOptions::new().write(true).open(name) {
+    match std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .security_qos_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0)
+        .open(name)
+    {
         Ok(pipe) => unsafe {
             use std::os::windows::io::AsRawHandle;
             let (mut theirs, mut ours) = (0u32, 0u32);

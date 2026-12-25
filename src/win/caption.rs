@@ -259,20 +259,23 @@ pub unsafe fn calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LR
     // With wparam TRUE (a frame change, a move or a resize) lparam points at
     // NCCALCSIZE_PARAMS, whose first rectangle becomes the client area. With FALSE (while the
     // window is being created) it points at that one rectangle alone.
-    let rect: &mut RECT = if wparam.0 != 0 {
+    let rect: *mut RECT = if wparam.0 != 0 {
         // SAFETY: as Windows documents WM_NCCALCSIZE with wparam TRUE.
-        &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0]
+        std::ptr::addr_of_mut!((*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0])
     } else {
         // SAFETY: as Windows documents WM_NCCALCSIZE with wparam FALSE.
-        &mut *(lparam.0 as *mut RECT)
+        lparam.0 as *mut RECT
     };
-    let top = rect.top;
+    if rect.is_null() {
+        return None;
+    }
+    let top = (*rect).top;
     // Windows' own sides and bottom.
     let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
-    rect.top = top;
+    (*rect).top = top;
     if maximized(hwnd) {
         // The window hangs past the screen by its frame: keep the strip on screen.
-        rect.top += frame_y(GetDpiForWindow(hwnd).max(96));
+        (*rect).top += frame_y(GetDpiForWindow(hwnd).max(96));
     }
     Some(r)
 }

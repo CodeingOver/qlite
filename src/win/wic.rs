@@ -117,7 +117,7 @@ impl Image<'static> {
         let factory = factory()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let decoder = unsafe { factory.CreateDecoderFromFilename(PCWSTR(wide.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand) }.map_err(fail)?;
-        Self::from_decoder(factory, decoder, hint, None)
+        Self::from_decoder(factory, None, decoder, hint)
     }
 
     /// Picture file `path` from its `bytes` (mapped or copied by `documents::map_file`), for a
@@ -135,10 +135,11 @@ impl Image<'static> {
             factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
         }
         .map_err(fail)?;
-        Self::from_decoder(factory, decoder, hint, Some(Held::File(bytes)))
+        Self::from_decoder(factory, Some(Held::File(bytes)), decoder, hint)
     }
 
-    fn from_decoder(factory: IWICImagingFactory, decoder: IWICBitmapDecoder, hint: Option<&'static str>, held: Option<Held>) -> Result<Self, String> {
+    // `held` precedes `decoder` so Rust drops `decoder` before freeing `held` on error.
+    fn from_decoder(factory: IWICImagingFactory, held: Option<Held>, decoder: IWICBitmapDecoder, hint: Option<&'static str>) -> Result<Self, String> {
         let fail = |e: windows::core::Error| hint.map_or_else(|| unreadable(e.clone()), str::to_string);
         let frame = unsafe { decoder.GetFrame(0) }.map_err(fail)?;
         let mut image = Self::from_frame(factory, frame).map_err(|e| hint.map_or(e, str::to_string))?;
@@ -182,13 +183,22 @@ impl Image<'static> {
     }
 }
 
-/// `len` bytes from `offset` of file `path`.
+/// Cap on an embedded RAW JPEG preview read into memory (AppContainer path).
+const MAX_PART_BYTES: u64 = 64 << 20;
+
+/// Up to `len` bytes from `offset` of file `path`, bounded so a crafted length can't OOM.
 fn read_part(path: &Path, offset: u64, len: u64) -> std::io::Result<Box<[u8]>> {
     use std::io::{Read, Seek, SeekFrom};
+    if len == 0 || len > MAX_PART_BYTES {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    }
     let mut f = file_access::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?];
-    f.read_exact(&mut bytes)?;
+    let mut bytes = Vec::new();
+    f.take(len).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    }
     Ok(bytes.into_boxed_slice())
 }
 
@@ -230,8 +240,12 @@ impl<'a> Image<'a> {
     fn from_frame(factory: IWICImagingFactory, frame: IWICBitmapFrameDecode) -> Result<Self, String> {
         let (mut w, mut h) = (0u32, 0u32);
         unsafe { frame.GetSize(&mut w, &mut h) }.map_err(unreadable)?;
+        let (w, h) = (i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX));
+        if w <= 0 || h <= 0 {
+            return Err("Image has empty dimensions".to_string());
+        }
         let orientation = Orientation::from_exif(exif_orientation(&frame).unwrap_or(1));
-        let stored = Size { width: w as i32, height: h as i32 };
+        let stored = Size { width: w, height: h };
         Ok(Image { factory, frame, stored, orientation, pages: None, scaled: [None, None], codec_hint: None, _source: None, _bytes: PhantomData })
     }
 }
@@ -249,14 +263,21 @@ fn exif_orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
 /// A frame's size in pixels, stretched so its pixels come out square: faxes are often stored
 /// at 204 x 98 dpi, which would otherwise show squashed to half height.
 fn square_pixels(frame: &IWICBitmapFrameDecode) -> Size {
+    const MAX_DIM: i32 = 65_535;
     let (mut w, mut h) = (0u32, 0u32);
     let (mut dx, mut dy) = (0f64, 0f64);
     unsafe {
         let _ = frame.GetSize(&mut w, &mut h);
         let _ = frame.GetResolution(&mut dx, &mut dy);
     }
-    let h = if dx > 0.0 && dy > 0.0 && (dx - dy).abs() > 1.0 { (h as f64 * dx / dy).round() as u32 } else { h };
-    Size { width: w.max(1) as i32, height: h.max(1) as i32 }
+    let h = if dx.is_finite() && dy.is_finite() && dx > 0.0 && dy > 0.0 && (dx - dy).abs() > 1.0 {
+        let ratio = (dx / dy).clamp(0.05, 20.0);
+        ((h as f64 * ratio).round() as i64).clamp(1, MAX_DIM as i64) as i32
+    } else {
+        i32::try_from(h).unwrap_or(MAX_DIM).clamp(1, MAX_DIM)
+    };
+    let w = i32::try_from(w).unwrap_or(MAX_DIM).clamp(1, MAX_DIM);
+    Size { width: w, height: h }
 }
 
 /// Pages rendered no bigger than this (either side, pixels) are page thumbnails: they keep
@@ -292,6 +313,9 @@ impl Source for Image<'_> {
         // A single photo (Fill) is turned upright like `decode`; TIFF pages are shown as stored.
         let orientation = if self.pages.is_none() { self.orientation } else { Orientation::UPRIGHT };
         let (full, src) = (orientation.displayed(full), orientation.stored_rect(src, full));
+        if src.w <= 0 || src.h <= 0 {
+            return Err("Empty render area".to_string());
+        }
         let slot = usize::from(full.width.max(full.height) <= THUMBNAIL_MAX);
         let fresh = matches!(&self.scaled[slot], Some((i, s, _)) if *i == index && *s == full);
         if !fresh {
@@ -304,7 +328,7 @@ impl Source for Image<'_> {
                 let mut input: IWICBitmapSource = windows::core::Interface::cast(&frame).map_err(unreadable)?;
                 let (mut fw, mut fh) = (0u32, 0u32);
                 let _ = frame.GetSize(&mut fw, &mut fh);
-                let (pw, ph) = (full.width.max(1) as u32 * PRESCALE, full.height.max(1) as u32 * PRESCALE);
+                let (pw, ph) = ((full.width.max(1) as u32).saturating_mul(PRESCALE), (full.height.max(1) as u32).saturating_mul(PRESCALE));
                 if slot == 1 && pw < fw && ph < fh {
                     let near = self.factory.CreateBitmapScaler().map_err(unreadable)?;
                     near.Initialize(&input, pw, ph, WICBitmapInterpolationModeNearestNeighbor).map_err(unreadable)?;
@@ -322,8 +346,9 @@ impl Source for Image<'_> {
             self.scaled[slot] = Some((index, full, source));
         }
         let (_, _, source) = self.scaled[slot].as_ref().expect("set above");
-        let stride = src.w as u32 * 4;
-        let mut pixels = vec![0u8; (stride * src.h as u32) as usize];
+        let stride = (src.w as u32).checked_mul(4).ok_or_else(|| "Image tile is too large".to_string())?;
+        let total = (stride as usize).checked_mul(src.h as usize).ok_or_else(|| "Image tile is too large".to_string())?;
+        let mut pixels = vec![0u8; total];
         let rect = WICRect { X: src.x, Y: src.y, Width: src.w, Height: src.h };
         unsafe { source.CopyPixels(&rect, stride, &mut pixels) }.map_err(unreadable)?;
         let flat = composite(src.w, src.h, pixels, bg);
@@ -333,12 +358,16 @@ impl Source for Image<'_> {
     fn decode(&mut self, max: Size, bg: Color) -> Result<Bitmap, String> {
         // Scale in stored orientation, then turn the (small) result upright.
         let target = self.orientation.displayed(fit_within(self.size(), max));
+        if target.width <= 0 || target.height <= 0 {
+            return Err("Empty image dimensions".to_string());
+        }
         let (w, h) = (target.width as u32, target.height as u32);
-        let stride = w * 4;
+        let stride = w.checked_mul(4).ok_or_else(|| "Image is too large".to_string())?;
+        let total = (stride as usize).checked_mul(h as usize).ok_or_else(|| "Image is too large".to_string())?;
         // Upright, the scaled picture lands straight in the result. Turned, it is pulled a
         // band of rows at a time and each band placed upright, so the stored copy is never
         // held whole next to the upright one (a phone photo is usually turned).
-        let mut pixels = vec![0u8; (stride * h) as usize];
+        let mut pixels = vec![0u8; total];
         let hint = self.codec_hint;
         let failed = |e: windows::core::Error| hint.map_or_else(|| unreadable(e), str::to_string);
         unsafe {
@@ -350,11 +379,12 @@ impl Source for Image<'_> {
             if self.orientation == Orientation::UPRIGHT {
                 conv.CopyPixels(std::ptr::null(), stride, &mut pixels).map_err(failed)?;
             } else {
-                let mut band = vec![0u8; (stride * BAND_ROWS.min(h)) as usize];
+                let band_bytes = (stride as usize).checked_mul(BAND_ROWS.min(h) as usize).ok_or_else(|| "Image is too large".to_string())?;
+                let mut band = vec![0u8; band_bytes];
                 let mut y = 0;
                 while y < h {
                     let rows = BAND_ROWS.min(h - y);
-                    let part = &mut band[..(stride * rows) as usize];
+                    let part = &mut band[..(stride as usize * rows as usize)];
                     let rect = WICRect { X: 0, Y: y as i32, Width: w as i32, Height: rows as i32 };
                     conv.CopyPixels(&rect, stride, part).map_err(failed)?;
                     self.orientation.place_rows(part, y as i32, w as i32, h as i32, &mut pixels);

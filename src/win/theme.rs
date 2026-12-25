@@ -7,7 +7,7 @@ use windows::{
         Foundation::{BOOL, HMODULE, HWND, LPARAM},
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE},
         System::{
-            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ},
         },
     },
@@ -106,7 +106,7 @@ pub fn menus(choice: Choice) {
     unsafe {
         let module = match GetModuleHandleW(w!("uxtheme.dll")) {
             Ok(m) => m,
-            Err(_) => match LoadLibraryW(w!("uxtheme.dll")) {
+            Err(_) => match LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
                 Ok(m) => m,
                 Err(_) => return,
             },

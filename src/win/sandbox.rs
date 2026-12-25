@@ -50,8 +50,8 @@ use windows::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
                 SE_KERNEL_OBJECT,
             },
-            CreateWellKnownSid, GetSecurityDescriptorSacl, GetTokenInformation, SetKernelObjectSecurity, SetTokenInformation,
-            TokenIntegrityLevel, WinLowLabelSid, ACL, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
+            CreateWellKnownSid, GetAce, GetSecurityDescriptorSacl, GetTokenInformation, SetKernelObjectSecurity, SetTokenInformation,
+            TokenIntegrityLevel, WinLowLabelSid, ACE_HEADER, ACL, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
             TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
         },
         Storage::FileSystem::{
@@ -183,15 +183,33 @@ pub const LOW_LEVEL: u32 = 0x1000;
 pub unsafe fn integrity(process: HANDLE) -> Option<u32> {
     let mut token = HANDLE::default();
     OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
-    let mut buf = [0u8; 96];
+    let mut buf = [0u64; 12];
     let mut len = 0u32;
-    let got = GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), buf.len() as u32, &mut len);
+    let buf_bytes = std::mem::size_of_val(&buf);
+    let got = GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), buf_bytes as u32, &mut len);
     let _ = CloseHandle(token);
     got.ok()?;
+    let used = (len as usize).min(buf_bytes);
+    if used < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
     let label = &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
     let sid = label.Label.Sid.0.cast::<u8>();
+    if sid.is_null() {
+        return None;
+    }
+    let base = buf.as_ptr().cast::<u8>() as usize;
+    let end = base + used;
+    let sid_addr = sid as usize;
+    if sid_addr < base || sid_addr.checked_add(8).is_none_or(|a| a > end) {
+        return None;
+    }
     let subs = *sid.add(1) as usize;
     if subs == 0 {
+        return None;
+    }
+    let need = 8usize.checked_add(4usize.checked_mul(subs)?)?;
+    if sid_addr.checked_add(need).is_none_or(|a| a > end) {
         return None;
     }
     Some(sid.add(8 + 4 * (subs - 1)).cast::<u32>().read_unaligned())
@@ -392,16 +410,27 @@ unsafe fn label(handle: HANDLE) -> Option<u32> {
     if got != ERROR_SUCCESS {
         return None;
     }
-    // A label is one ACE: header (type, flags, size), access mask, then the SID
-    // S-1-16-<level>, whose one sub-authority is the level.
+    // A label ACE is SYSTEM_MANDATORY_LABEL_ACE: header (4 bytes), mask (4 bytes), then SID
+    // S-1-16-<level> (12 bytes for 1 sub-authority). Iterate every ACE so auditing ACEs before
+    // the mandatory label ACE are skipped rather than hiding the integrity level.
     const LABEL_ACE: u8 = 0x11;
-    let level = (!sacl.is_null() && (*sacl).AceCount >= 1 && (*sacl).AclSize as usize >= 8 + 8 + 12)
-        .then(|| {
-            let ace = sacl.cast::<u8>().add(std::mem::size_of::<ACL>());
-            let sid = ace.add(8);
-            (*ace == LABEL_ACE && *sid.add(1) == 1).then(|| sid.add(8).cast::<u32>().read_unaligned())
-        })
-        .flatten();
+    let mut level = None;
+    if !sacl.is_null() {
+        for i in 0..u32::from((*sacl).AceCount) {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(sacl, i, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                break;
+            }
+            let header = &*ace_ptr.cast::<ACE_HEADER>();
+            if header.AceType == LABEL_ACE && usize::from(header.AceSize) >= 8 + 12 {
+                let sid = ace_ptr.cast::<u8>().add(8);
+                if *sid.add(1) == 1 {
+                    level = Some(sid.add(8).cast::<u32>().read_unaligned());
+                    break;
+                }
+            }
+        }
+    }
     let _ = LocalFree(HLOCAL(sd.0));
     level
 }

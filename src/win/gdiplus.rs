@@ -12,7 +12,7 @@ use windows::{
         Graphics::Gdi::*,
         System::{
             DataExchange::{SetWinMetaFileBits, METAFILEPICT},
-            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         },
     },
 };
@@ -78,7 +78,7 @@ fn api() -> Option<&'static Api> {
 }
 
 unsafe fn load() -> Option<Api> {
-    let dll: HMODULE = LoadLibraryW(w!("gdiplus.dll")).ok()?;
+    let dll: HMODULE = LoadLibraryExW(w!("gdiplus.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
     macro_rules! f {
         ($name:literal) => {
             std::mem::transmute(GetProcAddress(dll, s!($name))?)

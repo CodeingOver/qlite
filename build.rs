@@ -93,7 +93,12 @@ fn main() {
         (res, status)
     };
     match status {
-        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", res.display()),
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg-bins={}", res.display());
+            if msvc {
+                println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+            }
+        }
         other => panic!("compiling assets/qlite.rc failed ({other:?}); install mingw-w64 (windres) or the Windows SDK (rc)"),
     }
 }

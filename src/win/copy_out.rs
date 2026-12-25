@@ -407,8 +407,14 @@ fn hold_destination(picked: &Path) -> Result<Held, String> {
         .open(picked)
         .map_err(|e| format!("Couldn't open {}: {e}", picked.display()))?;
     let path = final_path(&dir).ok_or_else(|| format!("Couldn't open {}", picked.display()))?;
-    let low = super::low_dir().and_then(|d| std::fs::canonicalize(d).ok());
-    if low.is_some_and(|low| path.starts_with(low)) {
+    let under = |dir: Option<PathBuf>| {
+        let root = dir.and_then(|d| std::fs::canonicalize(d).ok())?;
+        let p = path.to_string_lossy().to_lowercase();
+        let r = root.to_string_lossy().to_lowercase();
+        let r_trimmed = r.trim_end_matches(['\\', '/']);
+        Some(p == r_trimmed || p.starts_with(&format!("{r_trimmed}\\")) || p.starts_with(&format!("{r_trimmed}/")))
+    };
+    if under(super::low_dir()).unwrap_or(false) || under(super::container::temp_folder()).unwrap_or(false) {
         return Err("qlite's own temporary folder can't take copies: pick another folder".to_string());
     }
     // Folders made in a Low folder are Low too, so a sandboxed process could swap one for a

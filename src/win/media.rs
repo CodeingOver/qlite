@@ -92,6 +92,9 @@ fn mf() -> Result<&'static Mf, String> {
 unsafe fn out<T: Interface>(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> windows::core::Result<T> {
     let mut p = std::ptr::null_mut();
     call(&mut p).ok()?;
+    if p.is_null() {
+        return Err(windows::Win32::Foundation::E_POINTER.into());
+    }
     Ok(T::from_raw(p))
 }
 
@@ -279,14 +282,17 @@ impl Shared {
     fn frame(&self, data: &[u8]) {
         let mut s = self.state.lock().unwrap();
         let Some(Shape { width, height, stride, turn, nv12 }) = s.shape else { return };
+        if width <= 0 || height <= 0 {
+            return;
+        }
         if let Some(n) = nv12 {
             let pitch = stride.unsigned_abs().max(width as u32) as usize;
-            let rows = (data.len() * 2 / 3 / pitch.max(1)).max(height as usize);
+            let rows = (data.len().saturating_mul(2) / 3 / pitch.max(1)).max(height as usize);
             let f = Nv12 { data, pitch, rows, width: n.show.0 as usize, height: n.show.1 as usize, hd: n.hd, full_range: n.full_range };
             if !f.whole() {
                 return;
             }
-            let bytes = f.width * f.height * 4;
+            let Some(bytes) = f.width.checked_mul(f.height).and_then(|px| px.checked_mul(4)) else { return };
             let mut bgrx = match s.frame.take().map(Arc::try_unwrap) {
                 Some(Ok(b)) if b.bgrx.len() == bytes => b.bgrx,
                 _ => vec![0u8; bytes],
@@ -295,9 +301,9 @@ impl Shared {
             self.shown(&mut s, Bitmap { alpha: false, width: w as i32, height: h as i32, bgrx });
             return;
         }
-        let row = (width * 4) as usize;
+        let Some(row) = (width as usize).checked_mul(4) else { return };
         let pitch = stride.unsigned_abs() as usize;
-        if width <= 0 || height <= 0 || pitch < row {
+        if pitch < row {
             return;
         }
         let rows = (data.len() / pitch).min(height as usize);
@@ -845,18 +851,22 @@ struct ReadStream {
 
 impl ISequentialStream_Impl for ReadStream_Impl {
     fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+        if pv.is_null() {
+            return windows::Win32::Foundation::STG_E_INVALIDPOINTER;
+        }
         let mut pos = self.pos.lock().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: the caller gives `cb` writable bytes at `pv`.
+        // SAFETY: the caller gives `cb` writable bytes at `pv` (non-null checked above).
         let buf = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), cb as usize) };
         let mut done = 0usize;
         while done < buf.len() {
-            match self.file.read_at(*pos + done as u64, &mut buf[done..]) {
+            let Some(off) = pos.checked_add(done as u64) else { break };
+            match self.file.read_at(off, &mut buf[done..]) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(_) => return E_FAIL,
             }
         }
-        *pos += done as u64;
+        *pos = pos.saturating_add(done as u64);
         if !pcbread.is_null() {
             unsafe { *pcbread = done as u32 };
         }

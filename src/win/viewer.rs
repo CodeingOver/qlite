@@ -265,7 +265,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     // Held until exit, so the Helper and later Viewers know a Preview is open or opening.
     let (mutex, another) = win_instance::claim(handover::VIEWER_MUTEX);
     if handover::viewer_start(another, args.bench) == handover::ViewerStart::HandOver {
-        if let Some(hwnd) = win_instance::viewer_window() {
+        if let Some(hwnd) = win_instance::our_viewer_window() {
             if let Some(spec) = &args.host {
                 win_instance::send(hwnd, handover::HOST, Some(Path::new(spec)));
             }
@@ -750,7 +750,7 @@ fn toggle_pin(hwnd: HWND) {
 }
 
 fn pin(hwnd: HWND) {
-    let others = win_instance::pinned_windows().len();
+    let others = win_instance::our_pinned_windows().len();
     let pinned = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let v = s.as_mut()?;
@@ -929,7 +929,7 @@ unsafe fn run_window(title: &str, saved: Option<WindowRect>, host: Option<HostSp
     // creating it already asks for the frame).
     super::caption::start(host.is_none() && super::caption::possible());
     // Stepped off any pinned window sitting where the Preview would open.
-    let at = placement::off_pinned(placement::initial_rect(saved), &win_instance::pinned_windows());
+    let at = placement::off_pinned(placement::initial_rect(saved), &win_instance::our_pinned_windows());
     let Ok(hwnd) = CreateWindowExW(
         // Topmost: the Viewer is started from the background (the Helper) and shown without
         // activation, so Windows would otherwise put it behind the Explorer window that has

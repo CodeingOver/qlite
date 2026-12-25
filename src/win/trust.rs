@@ -135,7 +135,7 @@ pub fn open_checked(path: &Path, how: How, whose: Whose) -> Result<File, Refused
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(dir)
                 .map_err(|_| Refused::Folder)?;
-            if seen_trusted(&folder, true, false) != Trust::Yes {
+            if seen_trusted(&folder, true, true) != Trust::Yes {
                 return Err(Refused::Folder);
             }
             Some(folder)

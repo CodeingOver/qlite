@@ -180,7 +180,7 @@ struct Console<'a>(&'a dyn Say);
 impl FrontEnd for Console<'_> {
     fn before_swap(&mut self) {
         if self.0.window() {
-            for hwnd in super::instance::viewer_window().into_iter().chain(super::instance::pinned_windows()) {
+            for hwnd in super::instance::our_viewer_window().into_iter().chain(super::instance::our_pinned_windows()) {
                 super::instance::close(hwnd);
             }
         }

@@ -14,8 +14,7 @@
 
 use std::path::PathBuf;
 
-use crate::file_managers::window_text_path;
-use crate::helper::Selection;
+use crate::helper::intake::preview_path;
 
 /// The pipe's name for the user with this SID (`S-1-5-21-...`), as QuickLook names it.
 pub fn pipe_name(sid: &str) -> String {
@@ -47,11 +46,8 @@ pub fn parse(line: &str) -> Option<Message> {
     let (message, rest) = line.split_once('|').unwrap_or((line, ""));
     let name = message.trim().strip_prefix(PREFIX)?;
     // A path can't contain `|`, so the options (if any) start at the next one.
-    let path = rest.split('|').next().unwrap_or_default();
-    let file = || match window_text_path(path) {
-        Selection::One(p) => Some(p),
-        _ => None,
-    };
+    let path = rest.split('|').next().unwrap_or_default().trim().trim_matches('"');
+    let file = || preview_path(path);
     match name {
         "Toggle" => file().map(Message::Toggle),
         "Switch" => file().map(Message::Switch),

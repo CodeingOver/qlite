@@ -18,7 +18,6 @@ use std::{
     fs::File,
     io,
     os::windows::{
-        ffi::OsStrExt,
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, IntoRawHandle},
     },
@@ -46,7 +45,7 @@ use windows::{
         },
         Security::{
             Authorization::{
-                ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+                ConvertSidToStringSidW, GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
                 SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
             },
             CopySid, CreateWellKnownSid, FreeSid, WinBuiltinAnyPackageSid, GetLengthSid, GetTokenInformation,
@@ -54,10 +53,10 @@ use windows::{
             TokenIsAppContainer, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
         },
         Storage::FileSystem::{
-            FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, GetFileType,
-            GetFinalPathNameByHandleW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK,
-            GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS, VOLUME_NAME_NONE,
+            FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+            GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            GETFINALPATHNAMEBYHANDLE_FLAGS, READ_CONTROL, VOLUME_NAME_DOS, VOLUME_NAME_NONE, WRITE_DAC,
         },
         System::{
             Com::CoTaskMemFree,
@@ -275,12 +274,25 @@ fn grant_exe() -> Vec<PathBuf> {
     files
 }
 
-/// Adds an allow entry for `sid` with `mask` to the file `path` (no inheritance).
+/// Adds an allow entry for `sid` with `mask` to the file `path` (no inheritance),
+/// refusing symbolic links, junctions, and hard-linked files so a planted link can't
+/// redirect the DACL edit.
 unsafe fn grant(path: &Path, sid: PSID, mask: u32) -> Result<(), String> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL.0 | WRITE_DAC.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(|e| format!("open: {e}"))?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    GetFileInformationByHandle(handle, &mut info).map_err(|e| format!("stat: {e}"))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks > 1 {
+        return Err("refused link".to_string());
+    }
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
-    let r = GetNamedSecurityInfoW(PCWSTR(wide.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, &mut sd);
+    let r = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, Some(&mut sd));
     if r != ERROR_SUCCESS {
         return Err(format!("read rights: {}", r.0));
     }
@@ -302,7 +314,7 @@ unsafe fn grant(path: &Path, sid: PSID, mask: u32) -> Result<(), String> {
         let _ = LocalFree(HLOCAL(sd.0));
         return Err(format!("add entry: {}", r.0));
     }
-    let r = SetNamedSecurityInfoW(PCWSTR(wide.as_ptr()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, PSID::default(), PSID::default(), Some(new), None);
+    let r = SetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, PSID::default(), PSID::default(), Some(new), None);
     let _ = LocalFree(HLOCAL(new.cast()));
     let _ = LocalFree(HLOCAL(sd.0));
     if r != ERROR_SUCCESS {
@@ -364,6 +376,7 @@ pub fn start(
     let sid = sid().ok_or((Reason::ContainerStartFailed, "no AppContainer profile".to_string()))?;
     let opened = open_shared(path);
     launch.file_error = opened.as_ref().err().map(|e| e.raw_os_error().unwrap_or(ERROR_ACCESS_DENIED_CODE));
+    let real_given = opened.as_ref().ok().and_then(final_path);
     let file = opened.ok().map(|f| HANDLE(f.into_raw_handle()));
     let ready = ready.and_then(inheritable_copy);
     // Set by the Viewer as its own code starts: the Helper keeps `ran`, the Viewer gets a copy.
@@ -392,6 +405,9 @@ pub fn start(
             let _ = SetHandleInformation(f, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
         }
         note_given(path);
+        if let Some(real) = &real_given {
+            note_given(real);
+        }
     }
     let temp = temp_folder();
     let mut env = with_temp(&[], &temp);
@@ -490,6 +506,10 @@ pub fn deliver(hwnd: HWND, how: How, path: &Path) -> Delivered {
             };
             return if contained { Delivered::NotGiven } else { plain() };
         };
+        if !super::instance::same_exe(process) {
+            let _ = CloseHandle(process);
+            return Delivered::NotGiven;
+        }
         let delivered = match token_is_container(process) {
             true => give(process, hwnd, how, path),
             false => plain(),
@@ -513,6 +533,9 @@ pub fn deliver_to(pid: u32, hwnd: HWND, how: How, path: &Path) -> Delivered {
 unsafe fn give(process: HANDLE, hwnd: HWND, how: How, path: &Path) -> Delivered {
     let Ok(file) = file_access::open_to_pass(path) else { return Delivered::NotGiven };
     note_given(path);
+    if let Some(real) = final_path(&file) {
+        note_given(&real);
+    }
     let mut theirs = HANDLE::default();
     if DuplicateHandle(GetCurrentProcess(), HANDLE(file.as_raw_handle()), process, &mut theirs, 0, false, DUPLICATE_SAME_ACCESS).is_err() {
         return Delivered::NotGiven;
@@ -624,8 +647,23 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
     }
 }
 
-/// The anchor: a copy of handle `value` from the Viewer, if it is a file or folder on a disk,
-/// and where that file really is.
+/// Whether `path` lies inside one of qlite's own writable sandbox folders (`AC\Temp` or `LocalLow`).
+fn in_sandbox_temp(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase();
+    let under = |dir: Option<PathBuf>| {
+        let d = dir?;
+        let candidates = [Some(d.clone()), std::fs::canonicalize(&d).ok().map(|c| PathBuf::from(plain(&c.to_string_lossy())))];
+        Some(candidates.into_iter().flatten().any(|root| {
+            let r = root.to_string_lossy().to_lowercase();
+            let r = r.trim_end_matches(['\\', '/']);
+            !r.is_empty() && (p == r || p.starts_with(&format!("{r}\\")) || p.starts_with(&format!("{r}/")))
+        }))
+    };
+    under(temp_folder()).unwrap_or(false) || under(super::low_dir()).unwrap_or(false)
+}
+
+/// The anchor: a copy of handle `value` from the Viewer, if it is a file or folder on a disk
+/// that this Helper actually handed to a container Viewer (never a self-created file in `AC\Temp`).
 unsafe fn take_anchor(viewer: HANDLE, value: isize) -> Option<(File, PathBuf)> {
     let mut ours = HANDLE::default();
     DuplicateHandle(viewer, HANDLE(value as *mut c_void), GetCurrentProcess(), &mut ours, 0, false, DUPLICATE_SAME_ACCESS).ok()?;
@@ -634,6 +672,9 @@ unsafe fn take_anchor(viewer: HANDLE, value: isize) -> Option<(File, PathBuf)> {
         return None;
     }
     let path = final_path(&file)?;
+    if in_sandbox_temp(&path) || !given_by_us(&path.to_string_lossy()) {
+        return None;
+    }
     Some((file, path))
 }
 
@@ -692,7 +733,7 @@ fn carry_out(granted: Grant) -> Option<File> {
 fn open_picture(from: &Path, link: &Path) -> Option<File> {
     let trusted = Trusted { servers: TRUSTED.lock().unwrap_or_else(|p| p.into_inner()).clone(), this_file: allowed_for(from) };
     match Check::for_file(from, trusted).resolve(&link.to_string_lossy()) {
-        Target::Open(real) if grant::is_picture(&real) => File::open(real).ok(),
+        Target::Open(real) if grant::is_picture(&real) => open_beside(&real),
         _ => None,
     }
 }
@@ -706,18 +747,32 @@ fn refused(r: &FileRequest, why: &str) -> Option<isize> {
 
 /// Opens a file beside an anchor, refusing a symbolic link or junction (it could lead to
 /// another computer, which Windows would sign in to). Other reparse points, like OneDrive's,
-/// are files.
+/// are files. Keeps `probe` open while opening for reading and verifies both handles refer
+/// to the exact same file object to eliminate TOCTOU swaps.
 fn open_beside(path: &Path) -> Option<File> {
     const NAME_SURROGATE: u32 = 0x2000_0000;
-    let probe = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()?;
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
     unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
     if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
         return None;
     }
+    let mut before = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(probe.as_raw_handle()), &mut before) }.ok()?;
+    let file = File::open(path).ok()?;
+    let mut after = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut after) }.ok()?;
+    let same = before.dwVolumeSerialNumber == after.dwVolumeSerialNumber
+        && before.nFileIndexHigh == after.nFileIndexHigh
+        && before.nFileIndexLow == after.nFileIndexLow;
     drop(probe);
-    File::open(path).ok()
+    same.then_some(file)
 }
 
 fn allowed_for(from: &Path) -> Vec<String> {

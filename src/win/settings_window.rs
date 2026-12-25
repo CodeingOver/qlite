@@ -37,7 +37,7 @@ use windows::{
         },
         System::{
             ApplicationInstallationAndServicing::{ActivateActCtx, CreateActCtxW, ACTCTXW},
-            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         },
         UI::{
             Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE},
@@ -370,7 +370,7 @@ pub(super) unsafe fn common_controls(hinst: HINSTANCE) {
         let mut cookie = 0usize;
         let _ = ActivateActCtx(handle, &mut cookie);
     }
-    let Ok(comctl) = LoadLibraryW(w!("comctl32.dll")) else { return };
+    let Ok(comctl) = LoadLibraryExW(w!("comctl32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
     let Some(init) = GetProcAddress(comctl, windows::core::s!("InitCommonControlsEx")) else { return };
     let init: unsafe extern "system" fn(*const INITCOMMONCONTROLSEX) -> BOOL = std::mem::transmute(init);
     let icc = INITCOMMONCONTROLSEX {
@@ -596,57 +596,65 @@ unsafe fn build(hinst: HINSTANCE) {
     note(advanced, -1, "The link opens VirusTotal's page in your browser. qlite sends nothing itself.", (58, 440, 392, 34));
 
     if admin {
-        // Updates: only the two settings. Updating is the administrator's window's job.
-        group(about, "Updates", (8, 6, 452, 100));
-        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 30, 420, 22));
-        label(about, "Get:", (22, 65, 40, 20));
-        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (66, 61, 280, 200), Ink::Normal);
+        // Offline build: online updates are removed; keep hidden controls so admin file load/save stays compatible.
+        group(about, "Updates", (8, 6, 452, 86));
+        note(
+            about,
+            -1,
+            "Offline build: online update checks are disabled and qlite makes no network requests. Update using Install from zip in the administrator's window.",
+            (22, 30, 424, 52),
+        );
+        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 30, 1, 1));
+        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (22, 30, 1, 1), Ink::Normal);
         for name in CHANNEL_LABELS.iter().map(|(_, n)| *n).chain(Some(USERS_CHOOSE)) {
             let t = wide(name);
             SendMessageW(channel, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
         }
-        note(about, -1, "With update checks off for everyone, qlite makes no network requests at all; you update it from the administrator's window.", (22, 116, 430, 40));
+        let _ = ShowWindow(item(ID_UPDCHECK), SW_HIDE);
+        let _ = ShowWindow(item(ID_CHANNEL), SW_HIDE);
         note(
             about,
             -1,
             "Lock this tab, at the bottom of each tab, takes the whole tab out of users' hands: what you set applies, what you leave to users takes qlite's default, and their own values are ignored.",
-            (22, 166, 430, 58),
+            (22, 108, 430, 58),
         );
     } else {
-        // About.
-        group(about, "Updates", (8, 6, 452, 240));
+        // About (offline build).
+        let everyone = with(|s| s.about.for_everyone).unwrap_or(false);
+        let upd_h = if everyone { 180 } else { 112 };
+        let more_y = 6 + upd_h + 12;
+        group(about, "Updates", (8, 6, 452, upd_h));
         label(about, &format!("Installed version: {}", upd::CURRENT), (22, 34, 420, 20));
-        note(about, ID_UPDSTATUS, "", (22, 58, 424, 54));
-        button(about, ID_CHECKNOW, "Check now", (22, 118, 110, 28));
-        button(about, ID_UPDATENOW, "Update now", (142, 118, 120, 28));
-        note(about, ID_UPDNOTE, "Open previews will close.", (22, 152, 424, 20));
-        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 180, 420, 22));
-        add(about, STATIC, "Get:", 0, WINDOW_EX_STYLE(0), ID_CHANNELLABEL, (22, 211, 40, 20), Ink::Normal);
-        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (66, 207, 280, 200), Ink::Normal);
+        note(about, ID_UPDSTATUS, "", (22, 58, 424, 46));
+        button(about, ID_CHECKNOW, "Check now", (22, 118, 1, 1));
+        button(about, ID_UPDATENOW, "Update now", (142, 118, 1, 1));
+        note(about, ID_UPDNOTE, "", (22, 152, 1, 1));
+        check(about, ID_UPDCHECK, "Check for updates when Settings opens", (22, 180, 1, 1));
+        add(about, STATIC, "Get:", 0, WINDOW_EX_STYLE(0), ID_CHANNELLABEL, (22, 211, 1, 1), Ink::Normal);
+        let channel = add(about, COMBO, "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0, WINDOW_EX_STYLE(0), ID_CHANNEL, (66, 207, 1, 1), Ink::Normal);
         for (_, name) in CHANNEL_LABELS {
             let t = wide(name);
             SendMessageW(channel, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
         }
-        group(about, "More", (8, 254, 452, 128));
-        button(about, ID_NOTES, "Release notes", (22, 280, 130, 28));
-        button(about, ID_LICENCES, "Licences", (162, 280, 130, 28));
+        group(about, "More", (8, more_y, 452, 128));
+        button(about, ID_NOTES, "Release notes", (22, more_y + 26, 130, 28));
+        button(about, ID_LICENCES, "Licences", (162, more_y + 26, 130, 28));
         // Beta and test builds ask for word on how they do.
         if Version::current().is_some_and(Version::is_pre) {
-            button(about, ID_FEEDBACK, "Send feedback", (302, 280, 144, 28));
+            button(about, ID_FEEDBACK, "Send feedback", (302, more_y + 26, 144, 28));
         }
         // An administrator on a shared copy can open the elevated admin window here.
-        let everyone = with(|s| s.about.for_everyone).unwrap_or(false);
         if everyone {
-            let b = button(about, ID_FOREVERYONE, "Administer for everyone...", (22, 118, 190, 28));
+            let b = button(about, ID_FOREVERYONE, "Administer for everyone...", (22, 114, 190, 28));
             // The UAC shield on the button (BCM_SETSHIELD): it asks for administrator rights.
             SendMessageW(b, 0x160C, WPARAM(0), LPARAM(1));
-            note(about, ID_EVERYONENOTE, "Updates, settings and test builds for every user here. Settings closes.", (22, 152, 424, 20));
+            note(about, ID_EVERYONENOTE, "Updates, settings and test builds for every user here. Settings closes.", (22, 148, 424, 24));
         }
         note(
             about,
             ID_NETNOTE,
             "Offline build: qlite never makes network requests.",
-            (22, 316, 424, 58),
+            (22, more_y + 64, 424, 52),
         );
 
         for page in 0..4 {

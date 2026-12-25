@@ -1029,13 +1029,30 @@ pub struct Ace<'a> {
 /// entries that would let any other user of a shared computer change it. `None` (no list at
 /// all) lets anyone do anything.
 pub fn others_may_change<'a>(aces: Option<impl IntoIterator<Item = Ace<'a>>>) -> bool {
-    // Everyone, Anonymous, Interactive, Authenticated Users, Users, Guests.
-    const OTHERS: [&str; 6] = ["S-1-1-0", "S-1-5-7", "S-1-5-4", "S-1-5-11", "S-1-5-32-545", "S-1-5-32-546"];
-    // Write data / add file, append data / add folder, change permissions, take ownership,
-    // generic all, generic write.
-    const CHANGE: u32 = 0x2 | 0x4 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+    // Everyone, Anonymous, Interactive, Authenticated Users, Terminal Server User,
+    // Users, Guests, Power Users, Remote Desktop Users, All (Restricted) Application Packages.
+    const OTHERS: [&str; 11] = [
+        "S-1-1-0",
+        "S-1-5-7",
+        "S-1-5-4",
+        "S-1-5-11",
+        "S-1-5-13",
+        "S-1-5-32-545",
+        "S-1-5-32-546",
+        "S-1-5-32-547",
+        "S-1-5-32-555",
+        "S-1-15-2-1",
+        "S-1-15-2-2",
+    ];
+    let is_other = |sid: &str| {
+        OTHERS.contains(&sid)
+            || (sid.starts_with("S-1-5-21-") && (sid.ends_with("-513") || sid.ends_with("-514") || sid.ends_with("-515")))
+    };
+    // Write data / add file, append data / add folder, write EA, delete child, write attributes,
+    // delete, change permissions, take ownership, generic all, generic write.
+    const CHANGE: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
     let Some(aces) = aces else { return true };
-    aces.into_iter().any(|a| a.allow && !a.inherit_only && a.mask & CHANGE != 0 && OTHERS.contains(&a.sid))
+    aces.into_iter().any(|a| a.allow && !a.inherit_only && a.mask & CHANGE != 0 && is_other(a.sid))
 }
 
 /// Whether the administrator's settings file is honoured: its folder and the file are both

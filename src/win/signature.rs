@@ -155,8 +155,8 @@ struct Borrowed(HANDLE);
 /// imported or persisted, and nothing is added to any certificate store.
 pub fn pfx_certificates(pfx: &[u8]) -> Option<Vec<Vec<u8>>> {
     use windows::Win32::Security::Cryptography::{
-        CertCloseStore, CertEnumCertificatesInStore, PFXImportCertStore, PFXVerifyPassword, CRYPT_INTEGER_BLOB, CRYPT_KEY_FLAGS,
-        PKCS12_NO_PERSIST_KEY, PKCS12_ONLY_CERTIFICATES,
+        CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext, PFXImportCertStore, PFXVerifyPassword, CRYPT_INTEGER_BLOB,
+        CRYPT_KEY_FLAGS, PKCS12_NO_PERSIST_KEY, PKCS12_ONLY_CERTIFICATES,
     };
     let blob = CRYPT_INTEGER_BLOB { cbData: u32::try_from(pfx.len()).ok()?, pbData: pfx.as_ptr().cast_mut() };
     unsafe {
@@ -166,8 +166,13 @@ pub fn pfx_certificates(pfx: &[u8]) -> Option<Vec<Vec<u8>>> {
         let mut cert = CertEnumCertificatesInStore(store, None);
         while !cert.is_null() && out.len() < 200 {
             let c = &*cert;
-            out.push(std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize).to_vec());
+            if !c.pbCertEncoded.is_null() && c.cbCertEncoded > 0 {
+                out.push(std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize).to_vec());
+            }
             cert = CertEnumCertificatesInStore(store, Some(cert));
+        }
+        if !cert.is_null() {
+            let _ = CertFreeCertificateContext(Some(cert));
         }
         let _ = CertCloseStore(store, 0);
         Some(out)

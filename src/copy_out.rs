@@ -159,7 +159,10 @@ pub fn read_origin(file: &Path) -> Origin {
     let mut f = match File::open(Path::new(&stream)) {
         Ok(f) => f,
         // 123 = ERROR_INVALID_NAME: no alternate streams on that volume.
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(123) => return Origin::Read(None),
+        Err(e) if e.raw_os_error() == Some(123) => return Origin::Read(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return if file.exists() { Origin::Read(None) } else { Origin::Unknown };
+        }
         Err(_) => return Origin::Unknown,
     };
     let mut bytes = Vec::new();

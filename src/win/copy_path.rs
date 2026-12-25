@@ -13,7 +13,7 @@ use qlite::{file_managers::parse_copied, helper::Selection};
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HANDLE, HGLOBAL, HWND},
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
         System::{
             DataExchange::*,
             Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
@@ -41,39 +41,51 @@ pub fn caret_showing(hwnd: HWND) -> bool {
 }
 
 /// Clipboard formats whose data is not a block of memory (bitmaps, metafiles, palettes,
-/// owner-drawn and private GDI formats): Windows makes the bitmap ones again from CF_DIB.
+/// private and owner-drawn GDI formats): Windows makes the bitmap ones again from CF_DIB.
 fn memory_format(format: u32) -> bool {
-    !matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x300..=0x3FF)
+    !matches!(format, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF)
 }
+
+/// Cap on total clipboard bytes backed up in Helper RAM while borrowing the clipboard.
+const MAX_SAVED_BYTES: usize = 16 << 20;
 
 /// What was on the clipboard, format by format.
 struct Saved(Vec<(u32, Vec<u8>)>);
 
-/// Opens the clipboard for `owner`, trying for a short while: another program may hold it.
-unsafe fn open(owner: HWND) -> bool {
+/// Opens the clipboard for `owner`, trying up to `limit`: another program may hold it.
+unsafe fn open_for(owner: HWND, limit: Duration) -> bool {
     let start = Instant::now();
     loop {
         if OpenClipboard(owner).is_ok() {
             return true;
         }
-        if start.elapsed() > Duration::from_millis(200) {
+        if start.elapsed() > limit {
             return false;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
+unsafe fn open(owner: HWND) -> bool {
+    open_for(owner, Duration::from_millis(200))
+}
+
 unsafe fn save() -> Saved {
     let mut saved = Vec::new();
+    let mut total = 0usize;
     let mut format = EnumClipboardFormats(0);
     while format != 0 {
         if memory_format(format) {
             if let Ok(h) = GetClipboardData(format) {
                 let g = HGLOBAL(h.0);
-                let p = GlobalLock(g) as *const u8;
-                if !p.is_null() {
-                    saved.push((format, std::slice::from_raw_parts(p, GlobalSize(g)).to_vec()));
-                    let _ = GlobalUnlock(g);
+                let size = GlobalSize(g);
+                if size <= MAX_SAVED_BYTES.saturating_sub(total) {
+                    let p = GlobalLock(g) as *const u8;
+                    if !p.is_null() {
+                        saved.push((format, std::slice::from_raw_parts(p, size).to_vec()));
+                        total += size;
+                        let _ = GlobalUnlock(g);
+                    }
                 }
             }
         }
@@ -83,15 +95,23 @@ unsafe fn save() -> Saved {
 }
 
 unsafe fn put(format: u32, bytes: &[u8]) {
-    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else { return };
+    let alloc_len = bytes.len().max(1);
+    let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, alloc_len) else { return };
     let p = GlobalLock(g) as *mut u8;
     if p.is_null() {
+        let _ = GlobalFree(g);
         return;
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    if bytes.is_empty() {
+        *p = 0;
+    } else {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    }
     let _ = GlobalUnlock(g);
-    // On success the clipboard owns the memory.
-    let _ = SetClipboardData(format, HANDLE(g.0));
+    // On success the clipboard owns the memory; on failure we must free it.
+    if SetClipboardData(format, HANDLE(g.0)).is_err() {
+        let _ = GlobalFree(g);
+    }
 }
 
 /// Puts the saved clipboard back, kept out of clipboard history and clipboard managers: to
@@ -125,6 +145,7 @@ unsafe fn text() -> Option<String> {
 }
 
 /// Presses and lets go of Ctrl+Shift+C in the foreground app, marked as qlite's.
+/// Respects modifiers the user is already holding (e.g. a Ctrl+Space preview hotkey).
 unsafe fn press_copy_path() {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -138,14 +159,31 @@ unsafe fn press_copy_path() {
             },
         },
     };
-    let inputs = [
-        key(VK_CONTROL, false),
-        key(VK_SHIFT, false),
-        key(VK_C, false),
-        key(VK_C, true),
-        key(VK_SHIFT, true),
-        key(VK_CONTROL, true),
-    ];
+    let held = |vk: VIRTUAL_KEY| GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0;
+    let ctrl_held = held(VK_CONTROL);
+    let shift_held = held(VK_SHIFT);
+    let alt_held = held(VK_MENU);
+    let mut inputs = Vec::with_capacity(8);
+    if alt_held {
+        inputs.push(key(VK_MENU, true));
+    }
+    if !ctrl_held {
+        inputs.push(key(VK_CONTROL, false));
+    }
+    if !shift_held {
+        inputs.push(key(VK_SHIFT, false));
+    }
+    inputs.push(key(VK_C, false));
+    inputs.push(key(VK_C, true));
+    if !shift_held {
+        inputs.push(key(VK_SHIFT, true));
+    }
+    if !ctrl_held {
+        inputs.push(key(VK_CONTROL, true));
+    }
+    if alt_held {
+        inputs.push(key(VK_MENU, false));
+    }
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
@@ -173,8 +211,8 @@ pub fn selection_by(owner: HWND, copy: impl FnOnce()) -> Selection {
         }
         let copied = GetClipboardSequenceNumber() != before;
 
-        if !open(owner) {
-            // Couldn't get it back: the user's clipboard stays as File Pilot left it.
+        // Retry longer when restoring so a busy clipboard manager / rdpclip doesn't wipe user data.
+        if !open_for(owner, Duration::from_millis(800)) {
             return Selection::Unknown;
         }
         let got = if copied { text() } else { None };
