@@ -199,6 +199,7 @@ impl<'a> Heif<'a> {
         let mut props: Vec<(&[u8; 4], &[u8])> = Vec::new();
         let mut assoc: Vec<(u32, Vec<u16>)> = Vec::new();
         let mut locs: Vec<(u32, u16, Vec<(u64, u64)>)> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for (kind, b) in boxes(meta) {
             let mut r = Rd { b, i: 0 };
             match kind {
@@ -219,7 +220,12 @@ impl<'a> Heif<'a> {
                         let id = if ver >= 3 { r.u32()? } else { r.u16()? as u32 };
                         r.u16()?; // protection index
                         let kind: [u8; 4] = r.bytes(4)?.try_into().ok()?;
-                        items.push(Item { id, kind, construction: 0, extents: vec![], props: vec![] });
+                        if seen_ids.insert(id) {
+                            if items.len() >= 65_536 {
+                                return None;
+                            }
+                            items.push(Item { id, kind, construction: 0, extents: vec![], props: vec![] });
+                        }
                     }
                 }
                 b"iref" => {

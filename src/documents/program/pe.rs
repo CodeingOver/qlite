@@ -48,13 +48,19 @@ struct Section {
 fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
     sections.iter().find(|s| rva >= s.va && rva - s.va < s.size.max(s.raw_size)).and_then(|s| {
         let off = rva - s.va;
-        (off < s.raw_size).then(|| (s.raw + off) as usize)
+        (off < s.raw_size).then(|| s.raw.checked_add(off).map(|o| o as usize)).flatten()
     })
 }
 
 /// True if the bytes start like a PE file.
 pub fn is_pe(b: &[u8]) -> bool {
-    b.starts_with(b"MZ") && u32_at(b, 0x3C).and_then(|o| b.get(o as usize..o as usize + 4)).is_some_and(|s| s == b"PE\0\0")
+    b.starts_with(b"MZ")
+        && u32_at(b, 0x3C)
+            .and_then(|o| {
+                let o = o as usize;
+                b.get(o..o.checked_add(4)?)
+            })
+            .is_some_and(|s| s == b"PE\0\0")
 }
 
 pub fn parse(b: &[u8]) -> Option<Pe> {
@@ -62,36 +68,42 @@ pub fn parse(b: &[u8]) -> Option<Pe> {
         return None;
     }
     let pe = u32_at(b, 0x3C)? as usize;
-    if b.get(pe..pe + 4)? != b"PE\0\0" {
+    if b.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
         return None;
     }
-    let coff = pe + 4;
+    let coff = pe.checked_add(4)?;
     let machine = u16_at(b, coff)?;
-    let nsect = u16_at(b, coff + 2)? as usize;
-    let stamp = u32_at(b, coff + 4)?;
-    let opt_size = u16_at(b, coff + 16)? as usize;
-    let chars = u16_at(b, coff + 18)?;
-    let opt = coff + 20;
+    let nsect = u16_at(b, coff.checked_add(2)?)? as usize;
+    let stamp = u32_at(b, coff.checked_add(4)?)?;
+    let opt_size = u16_at(b, coff.checked_add(16)?)? as usize;
+    let chars = u16_at(b, coff.checked_add(18)?)?;
+    let opt = coff.checked_add(20)?;
     let magic = u16_at(b, opt)?;
     let (dirs_at, ndirs_at) = match magic {
-        0x10B => (opt + 96, opt + 92),
-        0x20B => (opt + 112, opt + 108),
+        0x10B => (opt.checked_add(96)?, opt.checked_add(92)?),
+        0x20B => (opt.checked_add(112)?, opt.checked_add(108)?),
         _ => return None,
     };
-    let subsystem = u16_at(b, opt + 68).unwrap_or(0);
+    let subsystem = u16_at(b, opt.checked_add(68)?).unwrap_or(0);
     let ndirs = u32_at(b, ndirs_at).unwrap_or(0).min(16) as usize;
     let dir = |i: usize| -> Option<(u32, u32)> {
         if i >= ndirs {
             return None;
         }
-        let (a, s) = (u32_at(b, dirs_at + 8 * i)?, u32_at(b, dirs_at + 8 * i + 4)?);
+        let base = dirs_at.checked_add(8 * i)?;
+        let (a, s) = (u32_at(b, base)?, u32_at(b, base.checked_add(4)?)?);
         (a != 0 && s != 0).then_some((a, s))
     };
-    let sects_at = opt + opt_size;
+    let sects_at = opt.checked_add(opt_size)?;
     let sections: Vec<Section> = (0..nsect.min(96))
         .filter_map(|i| {
-            let s = sects_at + 40 * i;
-            Some(Section { size: u32_at(b, s + 8)?, va: u32_at(b, s + 12)?, raw_size: u32_at(b, s + 16)?, raw: u32_at(b, s + 20)? })
+            let s = sects_at.checked_add(40 * i)?;
+            Some(Section {
+                size: u32_at(b, s.checked_add(8)?)?,
+                va: u32_at(b, s.checked_add(12)?)?,
+                raw_size: u32_at(b, s.checked_add(16)?)?,
+                raw: u32_at(b, s.checked_add(20)?)?,
+            })
         })
         .collect();
 
@@ -122,14 +134,14 @@ pub fn parse(b: &[u8]) -> Option<Pe> {
     .to_string();
     // A real build date: after 1995 and not in the future (reproducible builds store a hash).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(i64::MAX, |d| d.as_secs() as i64);
-    out.built = Some(stamp as i64).filter(|&s| s > 788_918_400 && s <= now + 86_400);
+    out.built = Some(stamp as i64).filter(|&s| s > 788_918_400 && s <= now.saturating_add(86_400));
 
     // The security directory holds a file offset, not an RVA.
     if let Some((off, size)) = dir(4) {
         let (off, size) = (off as usize, size as usize);
-        if let (Some(len), Some(kind)) = (u32_at(b, off), u16_at(b, off + 6)) {
+        if let (Some(len), Some(kind)) = (u32_at(b, off), off.checked_add(6).and_then(|p| u16_at(b, p))) {
             let end = off.checked_add((len as usize).min(size));
-            if kind == 2 && end.is_some_and(|e| e <= b.len() && e > off + 8) {
+            if kind == 2 && end.is_some_and(|e| e <= b.len() && off.checked_add(8).is_some_and(|s| e > s)) {
                 out.signature = Some(off + 8..end.unwrap_or(0));
             }
         }
@@ -152,10 +164,18 @@ pub fn parse(b: &[u8]) -> Option<Pe> {
 /// language.
 fn version_resource(b: &[u8], root: usize) -> Option<(u32, u32)> {
     let entries = |dir: usize| -> Option<Vec<(u32, u32)>> {
-        let n = u16_at(b, dir + 12)? as usize + u16_at(b, dir + 14)? as usize;
-        Some((0..n.min(4096)).filter_map(|i| Some((u32_at(b, dir + 16 + 8 * i)?, u32_at(b, dir + 16 + 8 * i + 4)?))).collect())
+        let n = u16_at(b, dir.checked_add(12)?)? as usize + u16_at(b, dir.checked_add(14)?)? as usize;
+        let base = dir.checked_add(16)?;
+        Some(
+            (0..n.min(4096))
+                .filter_map(|i| {
+                    let e = base.checked_add(8 * i)?;
+                    Some((u32_at(b, e)?, u32_at(b, e.checked_add(4)?)?))
+                })
+                .collect(),
+        )
     };
-    let sub = |e: u32| (e & 0x8000_0000 != 0).then(|| root + (e & 0x7FFF_FFFF) as usize);
+    let sub = |e: u32| (e & 0x8000_0000 != 0).then(|| root.checked_add((e & 0x7FFF_FFFF) as usize)).flatten();
     let ty = entries(root)?.into_iter().find(|e| e.0 == 16)?;
     let names = sub(ty.1)?;
     let name = *entries(names)?.first()?;
@@ -164,8 +184,8 @@ fn version_resource(b: &[u8], root: usize) -> Option<(u32, u32)> {
     if lang.1 & 0x8000_0000 != 0 {
         return None;
     }
-    let data = root + lang.1 as usize;
-    Some((u32_at(b, data)?, u32_at(b, data + 4)?))
+    let data = root.checked_add(lang.1 as usize)?;
+    Some((u32_at(b, data)?, u32_at(b, data.checked_add(4)?)?))
 }
 
 /// One VS_VERSIONINFO-style block: its key, value bytes and children, and its total length.
@@ -178,26 +198,27 @@ struct Block<'a> {
 
 fn block(b: &[u8]) -> Option<(Block<'_>, usize)> {
     let len = (u16_at(b, 0)? as usize).min(b.len());
+    if len < 6 {
+        return None;
+    }
     let value_len = u16_at(b, 2)? as usize;
     let text = u16_at(b, 4)? == 1;
     let mut i = 6;
     let mut key = Vec::new();
-    while let Some(c) = u16_at(b, i) {
+    while i + 2 <= len && key.len() < 256 {
+        let Some(c) = u16_at(b, i) else { break };
         i += 2;
         if c == 0 {
             break;
         }
         key.push(c);
     }
-    let align = |x: usize| (x + 3) & !3;
-    let v_start = align(i);
-    let v_bytes = if text { value_len * 2 } else { value_len };
-    let v_end = (v_start + v_bytes).min(len);
-    let value = b.get(v_start.min(v_end)..v_end)?;
+    let align = |x: usize| x.saturating_add(3) & !3;
+    let v_start = align(i).min(len);
+    let v_bytes = if text { value_len.saturating_mul(2) } else { value_len };
+    let v_end = v_start.saturating_add(v_bytes).min(len);
+    let value = b.get(v_start..v_end)?;
     let c_start = align(v_end).min(len);
-    if len < 6 {
-        return None;
-    }
     Some((Block { key: String::from_utf16_lossy(&key), value, text, children: &b[c_start..len] }, align(len).max(1)))
 }
 

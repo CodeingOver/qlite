@@ -136,10 +136,10 @@ fn with_bmp_header(dib: Vec<u8>) -> Vec<u8> {
     let used = le32(32);
     let colors = if used != 0 { used } else if bit_count <= 8 { 1 << bit_count } else { 0 };
     let masks = if le32(16) == 3 && header == 40 { 12 } else { 0 };
-    let pixels_at = 14 + header + masks + colors * 4;
-    let mut out = Vec::with_capacity(dib.len() + 14);
+    let pixels_at = 14u32.saturating_add(header).saturating_add(masks).saturating_add(colors.saturating_mul(4));
+    let mut out = Vec::with_capacity(dib.len().saturating_add(14));
     out.extend_from_slice(b"BM");
-    out.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
+    out.extend_from_slice(&(dib.len().saturating_add(14).min(u32::MAX as usize) as u32).to_le_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
     out.extend_from_slice(&pixels_at.to_le_bytes());
     out.extend_from_slice(&dib);
@@ -994,16 +994,16 @@ impl Lists {
             None => {
                 let mut c = [0; 9];
                 for (k, l) in levels.iter().enumerate() {
-                    c[k] = l.start - 1;
+                    c[k] = l.start.saturating_sub(1);
                 }
                 counters.push((*lsid, c));
                 counters.len() - 1
             }
         };
         let c = &mut counters[i].1;
-        c[lvl] += 1;
+        c[lvl] = c[lvl].saturating_add(1);
         for (k, v) in c.iter_mut().enumerate().skip(lvl + 1) {
-            *v = levels.get(k).map_or(0, |l| l.start - 1);
+            *v = levels.get(k).map_or(0, |l| l.start.saturating_sub(1));
         }
         let level = &levels[lvl];
         if level.nfc == 255 {

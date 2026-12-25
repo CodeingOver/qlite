@@ -74,9 +74,10 @@ fn an_archive_listing_deletes_only_the_copies_it_made() {
     // with create_dir: none of them can be something that was there before.
     assert_eq!(text.matches(".create_new(true).open(&file)").count(), 1, "a file opened from the listing");
     assert_eq!(text.matches(".create_new(true).open(&p)").count(), 1, "a file unpacked for Copy to");
-    assert_eq!(text.matches("remove_file(").count(), 3, "the copy on Back, a copy that failed partway, and Made::clean");
+    assert_eq!(text.matches("remove_file(").count(), 4, "the copy on Back, a preview copy that failed partway, an unpack copy that failed partway, and Made::clean");
     assert!(text.contains("if std::fs::remove_file(&inside.file).is_ok() {"), "Back deletes the file it opened");
-    assert!(text.contains("Ok(()) => Ok(file),\n                Err(e) => {\n                    let _ = std::fs::remove_file(&file);"), "a failed copy deletes only itself");
+    assert!(text.contains("Ok(()) => Ok(file),\n                Err(e) => {\n                    let _ = std::fs::remove_file(&file);"), "a failed preview copy deletes only itself");
+    assert!(text.contains("Ok(()) => files += 1,\n            Err(e) => {\n                let _ = std::fs::remove_file(&path);"), "a failed unpack copy deletes only itself");
     // Copy to deletes only what it recorded in Made: the files it made with create_new and
     // the folders it made with create_dir.
     assert!(text.contains("fn clean(&mut self) {\n        for f in self.files.drain(..) {\n            let _ = std::fs::remove_file(f);"));

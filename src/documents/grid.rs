@@ -155,12 +155,12 @@ impl Axis {
     /// `default` everywhere except the `(index, size)` pairs given (any order; for a repeated
     /// index, the last one wins).
     pub fn new(default: i32, mut sizes: Vec<(u32, i32)>) -> Axis {
-        let default = default.max(1);
+        let default = default.clamp(1, 4000);
         sizes.reverse();
         sizes.sort_by_key(|&(i, _)| i); // stable: the last given for an index comes first
         sizes.dedup_by_key(|&mut (i, _)| i);
+        sizes.iter_mut().for_each(|e| e.1 = e.1.clamp(0, 4000));
         sizes.retain(|&(_, s)| s != default);
-        sizes.iter_mut().for_each(|e| e.1 = e.1.max(0));
         let mut starts = Vec::with_capacity(sizes.len());
         let mut delta = 0i64; // sum of (size - default) so far
         for &(i, s) in &sizes {
@@ -415,7 +415,7 @@ impl Lay<'_> {
         if style.size == self.style.size {
             self.line
         } else {
-            self.line * style.size / self.style.size.max(1)
+            (self.line as i64 * style.size as i64 / self.style.size.max(1) as i64).clamp(1, 4000) as i32
         }
     }
 
@@ -440,7 +440,7 @@ impl Lay<'_> {
             w += self.pad - 1;
         }
         let room = w;
-        if !cell.wrap && (cell.shrink || cell.number) && cell.text.chars().count() as i32 * style.size / 2 >= room {
+        if !cell.wrap && (cell.shrink || cell.number) && (cell.text.chars().count() as i64).saturating_mul(style.size as i64) / 2 >= room as i64 {
             let tw = self.m.text_width(&cell.text, &style);
             if tw > room && cell.shrink {
                 // Font widths do not scale exactly with size (hinting), so measure again
@@ -450,14 +450,14 @@ impl Lay<'_> {
                     if tw <= room || style.size <= 1 {
                         break;
                     }
-                    style.size = (style.size * room / tw.max(1)).min(style.size - 1).max(1);
+                    style.size = ((style.size as i64 * room.max(0) as i64 / tw.max(1) as i64) as i32).min(style.size - 1).max(1);
                     tw = self.m.text_width(&cell.text, &style);
                 }
                 cell.runs = None;
             } else if tw > room {
                 // Excel never cuts a number: it fills the cell with #.
                 let hash = self.m.text_width("#", &style).max(1);
-                cell.text = "#".repeat((w / hash).max(1) as usize);
+                cell.text = "#".repeat((w / hash).clamp(1, 512) as usize);
                 cell.runs = None;
             }
         }
@@ -479,15 +479,15 @@ impl Lay<'_> {
                 lines.push(para[range].trim_end().to_string());
             }
         }
-        let block = (lines.len() as i32 - 1) * step + line;
+        let block = (lines.len() as i32).saturating_sub(1).saturating_mul(step).saturating_add(line);
         let mut y = self.top(area, block, cell.valign);
         for text in lines {
             let top = y.max(area.y + 1);
-            let bottom = (y + line).min(area.bottom());
+            let bottom = y.saturating_add(line).min(area.bottom());
             if bottom > top && !text.is_empty() {
                 f.text(Rect::new(x, top, w, bottom - top), text, style);
             }
-            y += step;
+            y = y.saturating_add(step);
         }
     }
 
@@ -496,7 +496,7 @@ impl Lay<'_> {
     fn runs(&self, f: &mut Frame, area: Rect, (x, w): (i32, i32), cell: &Owned, runs: &[Run]) {
         let mut parts = Vec::with_capacity(runs.len());
         let mut at = 0;
-        let mut total = 0;
+        let mut total = 0i32;
         for run in runs {
             let end = run.end as usize;
             if end <= at || !cell.text.is_char_boundary(end) {
@@ -506,7 +506,7 @@ impl Lay<'_> {
             let text = cell.text[at..end].replace(['\r', '\n'], "");
             let st = TextStyle { align: Align::Left, ..self.style_with(cell, run.font.or(cell.font)) };
             let tw = self.m.text_width(&text, &st);
-            total += tw;
+            total = total.saturating_add(tw);
             parts.push((text, st, tw));
             at = end;
         }
@@ -524,7 +524,7 @@ impl Lay<'_> {
             if right > left && !text.is_empty() {
                 f.text(Rect::new(left, y, right - left, area.bottom() - y), text, st);
             }
-            px += tw;
+            px = px.saturating_add(tw);
         }
     }
 
@@ -583,9 +583,9 @@ pub fn view(src: &mut dyn GridSource, vp: &Viewport, m: &dyn Measure, pal: &Pale
             height: to_i32(hdr_h as i64 + dev(vp, ra.start(rows))),
         };
         let (fw, fh) = (to_i32(dev(vp, ca.start(fc))).min(w), to_i32(dev(vp, ra.start(fr))).min(h));
-        let line_y = vp.px(ra.default_size());
-        let page_y = ((h - hdr_h - fh) / line_y - 1).max(1) * line_y;
-        let steps = Steps { line_x: vp.px(ca.default_size()), line_y, page_y, wheel_y: 3 * line_y };
+        let line_y = vp.px(ra.default_size()).max(1);
+        let page_y = ((h - hdr_h - fh) / line_y - 1).max(1).saturating_mul(line_y);
+        let steps = Steps { line_x: vp.px(ca.default_size()).max(1), line_y, page_y, wheel_y: line_y.saturating_mul(3) };
         // The scrolling cells, then the frozen columns, rows and corner over them.
         let (x0, y0) = (hdr_w + fw, hdr_h + fh);
         let scroll_cols: Vec<Span> = spans(ca, vp, hdr_w, vp.scroll_x, w).into_iter().filter(|c| c.i >= fc).collect();
@@ -772,7 +772,7 @@ fn paint_pane(f: &mut Frame, src: &mut dyn GridSource, vp: &Viewport, lay: &Lay,
                     Align::Right => false,
                 };
             let st = lay.style_of(&cell);
-            if may_spill && cell.text.chars().count() as i32 * st.size > len - 2 * pad {
+            if may_spill && (cell.text.chars().count() as i64).saturating_mul(st.size as i64) > (len - 2 * pad) as i64 {
                 let need = m.text_width(&cell.text, &st) + 2 * pad;
                 if need > len {
                     // How far the empty neighbours on each side reach, up to `want` pixels;

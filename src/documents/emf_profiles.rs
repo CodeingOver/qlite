@@ -73,7 +73,7 @@ fn find(bytes: &[u8], depth: usize, budget: &mut usize) -> Option<Vec<(usize, u8
                 // steps are over records the walk already paid for.
                 while *cur < start && *cur < *stop {
                     match u32_at(bytes, *cur + 4) {
-                        Some(size) if size >= 8 => *cur += size as usize,
+                        Some(size) if size >= 8 => *cur = cur.saturating_add(size as usize),
                         _ => *cur = *stop,
                     }
                 }
@@ -130,6 +130,7 @@ fn walk(
             break;
         }
     }
+    split.finish(depth, budget, patches)?;
     Some(at)
 }
 
@@ -177,7 +178,7 @@ impl Split {
         budget: &mut usize,
         patches: &mut Vec<(usize, u8)>,
     ) -> Option<()> {
-        while at + 12 <= end {
+        while at.checked_add(12).is_some_and(|e| e <= end) {
             let (Some(kind), Some(flags)) = (u16_at(bytes, at), u16_at(bytes, at + 2)) else {
                 break;
             };
@@ -186,27 +187,30 @@ impl Split {
                 break;
             };
             let (size, data_size) = (size as usize, data_size as usize);
-            if size < 12 || size % 4 != 0 || at + size > end || data_size > size - 12 {
+            if size < 12 || size % 4 != 0 || at.checked_add(size).is_none_or(|e| e > end) || data_size > size - 12 {
                 break;
             }
             // Continued objects start with the whole object's size; only the pieces of
-            // objects that can hold a picture (brush, pen, image) are joined.
+            // objects that can hold a picture (brush, pen, image) are joined. Per MS-EMFPLUS,
+            // the final record of a continued object may clear the C bit (0x8000) and omit
+            // TotalObjectSize, so a non-continued record for an active id finishes it.
             let object_type = (flags >> 8) & 0x7F;
-            if kind == EMF_PLUS_OBJECT
-                && flags & 0x8000 != 0
-                && matches!(object_type, 1 | 2 | 5)
-                && data_size >= 4
-            {
-                let total = u32_at(bytes, at + 12)? as usize;
-                let (piece, len) = (at + 16, data_size - 4);
-                self.piece(
-                    bytes,
-                    (flags & 0xFF) as u8,
-                    (total, piece, len),
-                    depth,
-                    budget,
-                    patches,
-                )?;
+            let id = (flags & 0xFF) as u8;
+            if kind == EMF_PLUS_OBJECT {
+                if flags & 0x8000 != 0 && matches!(object_type, 1 | 2 | 5) && data_size >= 4 {
+                    let total = u32_at(bytes, at + 12)? as usize;
+                    let (piece, len) = (at + 16, data_size - 4);
+                    self.piece(
+                        bytes,
+                        id,
+                        (total, piece, len),
+                        depth,
+                        budget,
+                        patches,
+                    )?;
+                } else if flags & 0x8000 == 0 && self.objects.contains_key(&id) {
+                    self.final_piece(bytes, id, at + 12, data_size, depth, budget, patches)?;
+                }
             }
             at += size;
         }
@@ -225,30 +229,84 @@ impl Split {
         budget: &mut usize,
         patches: &mut Vec<(usize, u8)>,
     ) -> Option<()> {
-        // A whole object is never bigger than the file holding its pieces.
-        if total > bytes.len() {
-            return Some(());
+        // Bound the joined buffer by the enclosing input length (actual pieces are also
+        // charged to `budget`), without silently ignoring objects whose declared TotalObjectSize
+        // slightly exceeds the file.
+        let cap = total.min(bytes.len());
+        if self.objects.get(&id).is_some_and(|j| j.total != total) {
+            if let Some(prev) = self.objects.remove(&id) {
+                Self::scan_joined(prev, depth, budget, patches)?;
+            }
         }
         let joined = self.objects.entry(id).or_insert_with(|| Joined {
             total,
             bytes: Vec::new(),
             pieces: Vec::new(),
         });
-        if joined.total != total {
-            *joined = Joined {
-                total,
-                bytes: Vec::new(),
-                pieces: Vec::new(),
-            };
-        }
-        let len = len.min(total - joined.bytes.len());
+        let len = len.min(cap.saturating_sub(joined.bytes.len()));
         *budget = budget.checked_sub(len)?;
-        joined.pieces.push((joined.bytes.len(), at, len));
-        joined.bytes.extend_from_slice(&bytes[at..at + len]);
+        if len > 0 {
+            joined.pieces.push((joined.bytes.len(), at, len));
+            joined.bytes.extend_from_slice(&bytes[at..at + len]);
+        }
         if joined.bytes.len() < total {
             return Some(());
         }
         let joined = self.objects.remove(&id)?;
+        Self::scan_joined(joined, depth, budget, patches)
+    }
+
+    /// Appends the final `C=0` continuation record (no TotalObjectSize prefix) and scans the
+    /// completed object.
+    #[allow(clippy::too_many_arguments)]
+    fn final_piece(
+        &mut self,
+        bytes: &[u8],
+        id: u8,
+        at: usize,
+        len: usize,
+        depth: usize,
+        budget: &mut usize,
+        patches: &mut Vec<(usize, u8)>,
+    ) -> Option<()> {
+        let mut joined = self.objects.remove(&id)?;
+        let cap = joined.total.min(bytes.len());
+        let len = len.min(cap.saturating_sub(joined.bytes.len()));
+        *budget = budget.checked_sub(len)?;
+        if len > 0 {
+            joined.pieces.push((joined.bytes.len(), at, len));
+            joined.bytes.extend_from_slice(&bytes[at..at + len]);
+        }
+        Self::scan_joined(joined, depth, budget, patches)
+    }
+
+    /// Scans any split objects still open when the walk ends so a declared TotalObjectSize
+    /// larger than the supplied pieces cannot hide an embedded EMF.
+    fn finish(
+        &mut self,
+        depth: usize,
+        budget: &mut usize,
+        patches: &mut Vec<(usize, u8)>,
+    ) -> Option<()> {
+        let mut ids: Vec<u8> = self.objects.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(joined) = self.objects.remove(&id) {
+                Self::scan_joined(joined, depth, budget, patches)?;
+            }
+        }
+        Some(())
+    }
+
+    fn scan_joined(
+        joined: Joined,
+        depth: usize,
+        budget: &mut usize,
+        patches: &mut Vec<(usize, u8)>,
+    ) -> Option<()> {
+        if joined.bytes.is_empty() {
+            return Some(());
+        }
         for (off, value) in find(&joined.bytes, depth + 1, budget)? {
             let &(from, file_at, _) = joined.pieces.iter().rev().find(|p| p.0 <= off)?;
             patches.push((file_at + off - from, value));
@@ -556,5 +614,39 @@ mod tests {
         let mut bytes = emf(&[rectangle()]);
         bytes.extend_from_slice(&[0xFF; 20]);
         assert!(without_profiles(&bytes).is_some());
+    }
+
+    #[test]
+    fn split_emf_plus_with_c0_final_record_or_inflated_total_is_cleaned() {
+        let inner = emf(&[rectangle(), profile(), rectangle()]);
+        let object = image_object(&inner);
+        let cut = 16 + 108 + 24 + 6;
+        // Case 1: MS-EMFPLUS C=1 first piece followed by C=0 final piece (no TotalObjectSize).
+        let mut first_data = (object.len() as u32).to_le_bytes().to_vec();
+        first_data.extend_from_slice(&object[..cut]);
+        let one = plus_comment(&[(EMF_PLUS_OBJECT, 0x8000 | 0x0500 | 3, first_data)]);
+        let two = plus_comment(&[(EMF_PLUS_OBJECT, 0x0500 | 3, object[cut..].to_vec())]);
+        let bytes = emf(&[one.clone(), rectangle(), two]);
+        let clean = without_profiles(&bytes).unwrap();
+        let p1 = 108 + 16 + 16;
+        let p2 = 108 + one.len() + 24 + 16 + 12;
+        let mut joined = clean[p1..p1 + cut].to_vec();
+        joined.extend_from_slice(&clean[p2..p2 + object.len() - cut]);
+        assert_eq!(kinds(&joined[16..]), vec![EMR_HEADER, 43, EMR_COMMENT, 43, EMR_EOF]);
+
+        // Case 2: Inflated TotalObjectSize > file size, unfinished at EOF.
+        let mut big_first = ((bytes.len() + 500) as u32).to_le_bytes().to_vec();
+        big_first.extend_from_slice(&object[..cut]);
+        let mut big_second = ((bytes.len() + 500) as u32).to_le_bytes().to_vec();
+        big_second.extend_from_slice(&object[cut..]);
+        let c1 = plus_comment(&[(EMF_PLUS_OBJECT, 0x8000 | 0x0500 | 5, big_first)]);
+        let c2 = plus_comment(&[(EMF_PLUS_OBJECT, 0x8000 | 0x0500 | 5, big_second)]);
+        let inflated = emf(&[c1.clone(), rectangle(), c2]);
+        let clean2 = without_profiles(&inflated).unwrap();
+        let q1 = 108 + 16 + 16;
+        let q2 = 108 + c1.len() + 24 + 16 + 16;
+        let mut joined2 = clean2[q1..q1 + cut].to_vec();
+        joined2.extend_from_slice(&clean2[q2..q2 + object.len() - cut]);
+        assert_eq!(kinds(&joined2[16..]), vec![EMR_HEADER, 43, EMR_COMMENT, 43, EMR_EOF]);
     }
 }

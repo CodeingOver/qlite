@@ -205,7 +205,7 @@ impl Psd {
 
         // Which output column each source column lands in, and how many land in each.
         let col: Vec<u32> = (0..w).map(|x| (x * tw / w) as u32).collect();
-        let mut per_col = vec![0u32; tw];
+        let mut per_col = vec![0u64; tw];
         for &c in &col {
             per_col[c as usize] += 1;
         }
@@ -218,8 +218,8 @@ impl Psd {
         for ch in 0..used {
             r.seek(SeekFrom::Start(starts[ch])).map_err(|e| e.to_string())?;
             let fed: Vec<usize> = if self.mode == INDEXED { vec![0, 1, 2] } else { vec![ch] };
-            let mut acc = vec![vec![0u32; tw]; fed.len()];
-            let mut rows_in = 0u32;
+            let mut acc = vec![vec![0u64; tw]; fed.len()];
+            let mut rows_in = 0u64;
             for y in 0..h {
                 match &lengths {
                     None => r.read_exact(&mut row).map_err(|_| bad())?,
@@ -229,8 +229,8 @@ impl Psd {
                 for (k, &plane) in fed.iter().enumerate() {
                     let a = &mut acc[k];
                     match &self.palette {
-                        Some(p) => values.iter().zip(&col).for_each(|(&v, &c)| a[c as usize] += p[plane * 256 + v as usize] as u32),
-                        None => values.iter().zip(&col).for_each(|(&v, &c)| a[c as usize] += v as u32),
+                        Some(p) => values.iter().zip(&col).for_each(|(&v, &c)| a[c as usize] += p[plane * 256 + v as usize] as u64),
+                        None => values.iter().zip(&col).for_each(|(&v, &c)| a[c as usize] += v as u64),
                     }
                 }
                 rows_in += 1;
@@ -465,18 +465,27 @@ impl Psd {
             }
             kind @ (2 | 3) => {
                 // Deflate never grows data by more than a few bytes per 16 KB block.
-                let zipped_limit = (lw * lh) as u64 + (lw * lh / 1024) as u64 + 1024;
-                if lw * lh > 256 * 1024 * 1024 || len.saturating_sub(2) > zipped_limit {
+                let Some(raw_len) = lw.checked_mul(lh) else {
+                    return Ok(None);
+                };
+                let zipped_limit = raw_len as u64 + (raw_len / 1024) as u64 + 1024;
+                if raw_len > 256 * 1024 * 1024 || len.saturating_sub(2) > zipped_limit {
                     return Ok(None);
                 }
                 let mut zipped = vec![0u8; len.saturating_sub(2) as usize];
                 r.read_exact(&mut zipped).map_err(|_| bad())?;
-                let mut all = Vec::with_capacity(lw * lh);
-                flate2::read::ZlibDecoder::new(&zipped[..]).take((lw * lh) as u64).read_to_end(&mut all).map_err(|_| bad())?;
-                all.resize(lw * lh, 0);
+                let mut all = Vec::with_capacity(zipped.len().saturating_mul(4).min(raw_len).min(16 << 20));
+                flate2::read::ZlibDecoder::new(&zipped[..]).take(raw_len as u64).read_to_end(&mut all).map_err(|_| bad())?;
                 let mut y = 0;
                 Box::new(move |_: &mut R, row: &mut [u8]| {
-                    row.copy_from_slice(&all[y * lw..(y + 1) * lw]);
+                    let start = y * lw;
+                    if start >= all.len() {
+                        row.fill(0);
+                    } else {
+                        let avail = (all.len() - start).min(lw);
+                        row[..avail].copy_from_slice(&all[start..start + avail]);
+                        row[avail..].fill(0);
+                    }
                     if kind == 3 {
                         for x in 1..row.len() {
                             row[x] = row[x].wrapping_add(row[x - 1]);
@@ -499,8 +508,8 @@ impl Psd {
             (0..g.w as i64).contains(&cx).then(|| col(cx) - x0)
         };
         let cols: Vec<Option<usize>> = (0..lw).map(inside).collect();
-        let mut sums = vec![0u32; pw * ph];
-        let mut counts = vec![0u32; pw * ph];
+        let mut sums = vec![0u64; pw * ph];
+        let mut counts = vec![0u64; pw * ph];
         let mut row = vec![0u8; lw];
         for y in 0..lh {
             rows(r, &mut row)?;
@@ -511,7 +520,7 @@ impl Psd {
             let py = row_of(cy) - y0;
             for (x, c) in cols.iter().enumerate() {
                 if let Some(c) = c {
-                    sums[py * pw + c] += row[x] as u32;
+                    sums[py * pw + c] += row[x] as u64;
                     counts[py * pw + c] += 1;
                 }
             }

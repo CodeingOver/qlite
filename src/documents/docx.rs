@@ -268,13 +268,13 @@ impl Numbering {
         let c = self.counters.entry(num).or_insert_with(|| {
             let mut c = [0; 9];
             for (i, v) in c.iter_mut().enumerate() {
-                *v = starts[i] - 1;
+                *v = starts[i].saturating_sub(1);
             }
             c
         });
-        c[lvl] += 1;
+        c[lvl] = c[lvl].saturating_add(1);
         for (i, v) in c.iter_mut().enumerate().skip(lvl + 1) {
-            *v = starts[i] - 1;
+            *v = starts[i].saturating_sub(1);
         }
         let label = if this.fmt == "bullet" {
             bullet(&this.text)
@@ -489,7 +489,12 @@ impl Parser<'_> {
     fn table(&mut self, t: &Node) -> Table {
         let grid = t
             .child("tblGrid")
-            .map(|g| g.elems().filter(|c| c.name == "gridCol").map(|c| c.int("w").unwrap_or(0) as i32).collect())
+            .map(|g| {
+                g.elems()
+                    .filter(|c| c.name == "gridCol")
+                    .map(|c| c.int("w").unwrap_or(0).clamp(0, i32::MAX as i64) as i32)
+                    .collect()
+            })
             .unwrap_or_default();
         let mut rows = Vec::new();
         for tr in t.elems().filter(|e| e.name == "tr") {

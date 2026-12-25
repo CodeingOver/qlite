@@ -67,14 +67,14 @@ pub fn read_with(pkg: &mut Package, show_all: bool) -> Result<Flowed, String> {
     let mut budget = Budget::for_all(show_all);
     let mut blocks = Vec::new();
     // Chapter bytes read, and in the whole book: what "Show all" may cost goes by their share.
-    let total: usize = chapters.iter().map(|c| pkg.size(c).unwrap_or(0) as usize).sum();
+    let total: usize = chapters.iter().fold(0usize, |acc, c| acc.saturating_add(pkg.size(c).unwrap_or(0) as usize));
     let mut read = 0usize;
     for name in chapters {
         if budget.spent() {
             break;
         }
         let Some(bytes) = pkg.read(&name) else { continue };
-        read += bytes.len();
+        read = read.saturating_add(bytes.len());
         let text = String::from_utf8_lossy(&bytes);
         let chapter_dir = name.rsplit_once('/').map_or("", |(d, _)| d).to_string();
         let mut size_of = |key: &str| head_size(pkg, key);

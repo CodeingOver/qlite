@@ -8,6 +8,7 @@ use std::{
     io::{BufReader, Read},
     path::Path,
     rc::Rc,
+    sync::Arc,
 };
 
 use quick_xml::{events::Event, Reader};
@@ -19,6 +20,18 @@ use super::super::ooxml::{
     Package,
 };
 use super::numfmt::{builtin_local, NumFmt};
+
+/// Hard stream caps so a forged zip entry size cannot make XML parsing read unbounded bytes.
+const MAX_STYLES_BYTES: u64 = 64 << 20;
+const MAX_SHEET_SCAN_BYTES: u64 = 256 << 20;
+const MAX_STYLE_ITEMS: usize = 65_536;
+const MAX_RICH_STRINGS: usize = 100_000;
+const MAX_RICH_CELLS: usize = 200_000;
+const MAX_RUNS_PER_STRING: usize = 1024;
+const MAX_MERGES: usize = 100_000;
+const MAX_COND_RULES: usize = 1024;
+const MAX_COND_RANGES: usize = 1024;
+const MAX_AXIS_OVERRIDES: usize = 200_000;
 
 /// What a cell style (a `cellXfs` entry) says about how its cells show.
 #[derive(Clone, Debug, Default)]
@@ -53,7 +66,7 @@ pub struct SheetFormats {
     /// Rows and columns frozen at the top and left by the sheet's first view.
     pub frozen: (u32, u32),
     /// Cells inside the cap whose shared string mixes fonts, with its runs.
-    pub rich: HashMap<(u32, u32), Box<[Run]>>,
+    pub rich: HashMap<(u32, u32), Arc<[Run]>>,
     /// Colour scales and data bars, in the order the sheet lists them.
     pub cond: Vec<CondFormat>,
 }
@@ -99,27 +112,33 @@ const DIGIT_PX: f64 = 7.0;
 
 /// A `<col width>` (characters, padding included) in pixels, as Excel converts it.
 fn col_px(width: f64) -> i32 {
-    (((256.0 * width + (128.0 / DIGIT_PX).trunc()) / 256.0) * DIGIT_PX).trunc() as i32
+    if !width.is_finite() {
+        return DEFAULT_COL_PX;
+    }
+    ((((256.0 * width + (128.0 / DIGIT_PX).trunc()) / 256.0) * DIGIT_PX).trunc()).clamp(0.0, 4000.0) as i32
 }
 
 /// Points to 96-dpi pixels.
 fn pt_px(pt: f64) -> i32 {
-    (pt * 96.0 / 72.0).round() as i32
+    if !pt.is_finite() {
+        return DEFAULT_ROW_PX;
+    }
+    (pt * 96.0 / 72.0).round().clamp(0.0, 4000.0) as i32
 }
 
 /// Reads the styles of sheet `name`, limited to the first `max_rows` by `max_cols` cells.
 /// Merged cells are listed after all the rows, so finding them means reading on past the
-/// cap: at most `merge_budget` more bytes of sheet XML (`u64::MAX` for no limit).
+/// cap: at most `merge_budget` more bytes of sheet XML.
 /// `None` if the package cannot be read this way; the caller then shows General formatting.
 pub fn read(path: &Path, name: &str, max_rows: usize, max_cols: usize, merge_budget: u64) -> Option<SheetFormats> {
     let mut pkg = Package::open(path).ok()?;
     let (sheet_path, date1904) = sheet_part(&mut pkg, name)?;
     let theme = theme(&mut pkg);
     let (xfs, default_pt) = styles(&mut pkg, &theme);
-    let strings = rich_strings(&mut pkg, &theme, default_pt, merge_budget);
+    let strings = rich_strings(&mut pkg, &theme, default_pt, merge_budget.min(MAX_STYLES_BYTES));
     let caps = (max_rows as u32, max_cols as u32);
     let scan = scan_sheet(&mut pkg, &sheet_path, xfs.len() > 1, caps, merge_budget, &strings, &theme)?;
-    let rich = scan.rich.iter().filter_map(|&(at, i)| Some((at, strings.get(&i)?.clone().into_boxed_slice()))).collect();
+    let rich = scan.rich.iter().filter_map(|&(at, i)| Some((at, Arc::clone(strings.get(&i)?)))).collect();
     Some(SheetFormats {
         date1904,
         xfs,
@@ -235,7 +254,7 @@ fn edge_of(style: &str, color: Option<Color>) -> Option<Edge> {
 /// Also the workbook's default font size in points, which other sizes scale from.
 fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
     let Some(part) = pkg.stream("xl/styles.xml") else { return (Vec::new(), 11.0) };
-    let mut r = reader(part);
+    let mut r = reader(part.take(MAX_STYLES_BYTES));
     let mut custom: HashMap<u32, String> = HashMap::new();
     let mut fonts: Vec<RawFont> = Vec::new();
     let mut fills: Vec<Option<Color>> = Vec::new();
@@ -283,9 +302,11 @@ fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
         };
         match (e.local_name().as_ref().as_bytes(), &at) {
             (b"numFmt", _) => {
-                if let (Some(id), Some(code)) = (attr(e, b"numFmtId"), attr(e, b"formatCode")) {
-                    if let Ok(id) = id.parse() {
-                        custom.insert(id, code);
+                if custom.len() < MAX_STYLE_ITEMS {
+                    if let (Some(id), Some(code)) = (attr(e, b"numFmtId"), attr(e, b"formatCode")) {
+                        if let Ok(id) = id.parse() {
+                            custom.insert(id, code);
+                        }
                     }
                 }
             }
@@ -293,14 +314,18 @@ fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
             (b"fills", _) => at = In::Fills,
             (b"borders", _) => at = In::Borders,
             (b"cellXfs", _) => at = In::Xfs,
-            (b"font", In::Fonts) => fonts.push(RawFont { pt: 11.0, ..RawFont::default() }),
+            (b"font", In::Fonts) => {
+                if fonts.len() < MAX_STYLE_ITEMS {
+                    fonts.push(RawFont { pt: 11.0, ..RawFont::default() });
+                }
+            }
             (b"b", In::Fonts) => fonts.last_mut().into_iter().for_each(|f| f.bold = flag(e)),
             (b"i", In::Fonts) => fonts.last_mut().into_iter().for_each(|f| f.italic = flag(e)),
             (b"u", In::Fonts) => fonts.last_mut().into_iter().for_each(|f| f.underline = flag(e)),
             (b"strike", In::Fonts) => fonts.last_mut().into_iter().for_each(|f| f.strike = flag(e)),
             (b"sz", In::Fonts) => {
-                if let (Some(f), Some(v)) = (fonts.last_mut(), attr(e, b"val").and_then(|v| v.parse().ok())) {
-                    f.pt = v;
+                if let (Some(f), Some(v)) = (fonts.last_mut(), attr(e, b"val").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)) {
+                    f.pt = v.clamp(1.0, 409.0);
                 }
             }
             (b"name", In::Fonts) => {
@@ -313,14 +338,22 @@ fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
                     f.color = color(e, theme);
                 }
             }
-            (b"fill", In::Fills) => fills.push(None),
+            (b"fill", In::Fills) => {
+                if fills.len() < MAX_STYLE_ITEMS {
+                    fills.push(None);
+                }
+            }
             (b"patternFill", In::Fills) => solid = attr(e, b"patternType").as_deref() == Some("solid"),
             (b"fgColor", In::Fills) if solid => {
                 if let Some(f) = fills.last_mut() {
                     *f = color(e, theme);
                 }
             }
-            (b"border", In::Borders) => edges.push([None; 4]),
+            (b"border", In::Borders) => {
+                if edges.len() < MAX_STYLE_ITEMS {
+                    edges.push([None; 4]);
+                }
+            }
             (n @ (b"left" | b"right" | b"top" | b"bottom" | b"start" | b"end"), In::Borders) => {
                 let i = match n {
                     b"left" | b"start" => 0,
@@ -343,8 +376,10 @@ fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
                 }
             }
             (b"xf", In::Xfs) => {
-                let id = |k: &[u8]| attr(e, k).and_then(|v| v.parse().ok()).unwrap_or(0);
-                xfs.push(([id(b"numFmtId"), id(b"fontId"), id(b"fillId"), id(b"borderId")], Xf::default()));
+                if xfs.len() < MAX_STYLE_ITEMS {
+                    let id = |k: &[u8]| attr(e, k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    xfs.push(([id(b"numFmtId"), id(b"fontId"), id(b"fillId"), id(b"borderId")], Xf::default()));
+                }
             }
             (b"alignment", In::Xfs) => {
                 if let Some((_, xf)) = xfs.last_mut() {
@@ -415,8 +450,13 @@ fn styles(pkg: &mut Package, theme: &Scheme) -> (Vec<Xf>, f64) {
 
 /// `f` as the grid draws it, its size scaled from the default font's `default_pt`.
 fn cell_font(f: &RawFont, default_pt: f64) -> CellFont {
+    let scaled = if f.pt.is_finite() && f.pt > 0.0 {
+        (GRID_FONT_PX * f.pt / default_pt.max(1.0)).round()
+    } else {
+        GRID_FONT_PX
+    };
     CellFont {
-        size: ((GRID_FONT_PX * f.pt / default_pt.max(1.0)).round() as i32).max(1),
+        size: scaled.clamp(1.0, 200.0) as i32,
         family: f.family,
         bold: f.bold,
         italic: f.italic,
@@ -428,11 +468,11 @@ fn cell_font(f: &RawFont, default_pt: f64) -> CellFont {
 
 /// The shared strings that mix fonts, by index, as runs. Plain strings are left out, so a
 /// workbook without rich text costs one pass over the part and nothing kept. Reads at most
-/// `budget` bytes of the part (`u64::MAX` for all of it).
-fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64) -> HashMap<u32, Vec<Run>> {
+/// `budget` bytes of the part.
+fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64) -> HashMap<u32, Arc<[Run]>> {
     let mut out = HashMap::new();
     let Some(part) = pkg.stream("xl/sharedStrings.xml") else { return out };
-    let mut r = reader(part);
+    let mut r = reader(part.take(budget.saturating_add(1)));
     let mut buf = Vec::new();
     let flag = |e: &quick_xml::events::BytesStart| attr(e, b"val").is_none_or(|v| v != "0" && v != "false" && v != "none");
     let (mut index, mut len) = (0u32, 0usize);
@@ -444,7 +484,7 @@ fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64)
     let (mut text, mut preserve) = (String::new(), false);
     let mut rich = false;
     loop {
-        if r.buffer_position() > budget {
+        if r.buffer_position() > budget || out.len() >= MAX_RICH_STRINGS {
             break;
         }
         match r.read_event_into(&mut buf) {
@@ -474,7 +514,11 @@ fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64)
                         b"i" => f.italic = flag(&e),
                         b"u" => f.underline = flag(&e),
                         b"strike" => f.strike = flag(&e),
-                        b"sz" => f.pt = attr(&e, b"val").and_then(|v| v.parse().ok()).unwrap_or(f.pt),
+                        b"sz" => {
+                            if let Some(v) = attr(&e, b"val").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+                                f.pt = v.clamp(1.0, 409.0);
+                            }
+                        }
                         b"rFont" => f.family = attr(&e, b"val").map_or(f.family, |v| family(&v)),
                         b"color" => f.color = color(&e, theme),
                         _ => {}
@@ -484,13 +528,26 @@ fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64)
             },
             // Each <t> as calamine builds it: XML 1.0 line ends, entities resolved, and the ends
             // trimmed unless xml:space="preserve". Run ends are offsets into that string.
-            Ok(Event::Text(t)) if in_t => text.push_str(&t.xml10_content()),
-            Ok(Event::CData(t)) if in_t => text.push_str(&t.xml10_content()),
-            Ok(Event::GeneralRef(r)) if in_t => text.push_str(&crate::documents::ooxml::entity(&r).unwrap_or_default()),
+            Ok(Event::Text(t)) if in_t => {
+                if text.len() < (1 << 20) {
+                    text.push_str(&t.xml10_content());
+                }
+            }
+            Ok(Event::CData(t)) if in_t => {
+                if text.len() < (1 << 20) {
+                    text.push_str(&t.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_t => {
+                if text.len() < (1 << 20) {
+                    text.push_str(&crate::documents::ooxml::entity(&r).unwrap_or_default());
+                }
+            }
             Ok(Event::End(e)) => match e.local_name().as_ref().as_bytes() {
                 b"t" => {
                     if in_t {
-                        len += if preserve { text.len() } else { text.trim_matches([' ', '\t', '\r', '\n']).len() };
+                        let add = if preserve { text.len() } else { text.trim_matches([' ', '\t', '\r', '\n']).len() };
+                        len = len.saturating_add(add);
                     }
                     in_t = false;
                 }
@@ -498,13 +555,15 @@ fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64)
                 b"r" if in_run => {
                     in_run = false;
                     let f = font.take().map(|f| cell_font(&f, default_pt));
-                    runs.push(Run { end: len as u32, font: f });
+                    if runs.len() < MAX_RUNS_PER_STRING {
+                        runs.push(Run { end: len.min(u32::MAX as usize) as u32, font: f });
+                    }
                 }
                 b"si" => {
                     if rich && runs.last().is_some_and(|r| r.end as usize == len) {
-                        out.insert(index, std::mem::take(&mut runs));
+                        out.insert(index, Arc::from(std::mem::take(&mut runs)));
                     }
-                    index += 1;
+                    index = index.saturating_add(1);
                 }
                 _ => {}
             },
@@ -520,9 +579,15 @@ fn rich_strings(pkg: &mut Package, theme: &Scheme, default_pt: f64, budget: u64)
 fn cell_ref(r: &str) -> Option<(u32, u32)> {
     let split = r.find(|c: char| c.is_ascii_digit())?;
     let (letters, digits) = r.split_at(split);
+    if letters.is_empty() || letters.len() > 6 {
+        return None;
+    }
     let mut col = 0u32;
     for b in letters.bytes() {
-        col = col * 26 + u32::from(b.to_ascii_uppercase().checked_sub(b'A')?) + 1;
+        if !b.is_ascii_alphabetic() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add(u32::from(b.to_ascii_uppercase() - b'A') + 1)?;
     }
     Some((digits.parse::<u32>().ok()?.checked_sub(1)?, col.checked_sub(1)?))
 }
@@ -540,8 +605,8 @@ struct Scan {
 
 /// Reads the sheet's column widths, row heights and merged cells and, if `styled`, each
 /// cell's style index.
-fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols): (u32, u32), merge_budget: u64, strings: &HashMap<u32, Vec<Run>>, theme: &Scheme) -> Option<Scan> {
-    let mut r = reader(pkg.stream(part)?);
+fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols): (u32, u32), merge_budget: u64, strings: &HashMap<u32, Arc<[Run]>>, theme: &Scheme) -> Option<Scan> {
+    let mut r = reader(pkg.stream(part)?.take(MAX_SHEET_SCAN_BYTES));
     let mut buf = Vec::new();
     let (mut row, mut col) = (0u32, 0u32);
     let (mut default_col, mut default_row) = (DEFAULT_COL_PX, DEFAULT_ROW_PX);
@@ -555,7 +620,7 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
     let mut cf_ranges: Vec<Merge> = Vec::new();
     let mut cf_rule: Option<(bool, Vec<Cfvo>, Vec<Color>)> = None;
     let cfvo = |e: &quick_xml::events::BytesStart| {
-        let v = || attr(e, b"val").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let v = || attr(e, b"val").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
         match attr(e, b"type").as_deref() {
             Some("max") => Cfvo::Max,
             Some("num") => Cfvo::Num(v()),
@@ -568,7 +633,7 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
     let (mut shared, mut in_v): (Option<(u32, u32)>, bool) = (None, false);
     // Past the row cap: only looking for merged cells, until this byte position.
     let mut tail_until: Option<u64> = None;
-    let num = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).and_then(|v| v.parse::<f64>().ok());
+    let num = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
     let flag = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).is_some_and(|v| v == "1" || v == "true");
     let complete = loop {
         if tail_until.is_some_and(|end| r.buffer_position() > end) {
@@ -577,7 +642,9 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
         match r.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) if tail_until.is_some() && !matches!(e.local_name().as_ref().as_bytes(), b"conditionalFormatting" | b"cfRule" | b"colorScale" | b"dataBar" | b"cfvo" | b"color") => {
                 match e.local_name().as_ref().as_bytes() {
-                    b"mergeCell" => merges.extend(attr(&e, b"ref").and_then(|v| merge_ref(&v, max_rows, max_cols))),
+                    b"mergeCell" if merges.len() < MAX_MERGES => {
+                        merges.extend(attr(&e, b"ref").and_then(|v| merge_ref(&v, max_rows, max_cols)));
+                    }
                     n if AFTER_COND.contains(&n) => break true,
                     _ => {}
                 }
@@ -588,7 +655,7 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                         default_col = col_px(w);
                     } else if let Some(b) = num(&e, b"baseColWidth") {
                         // Characters without padding; Excel rounds the result up to 8 pixels.
-                        default_col = ((b * DIGIT_PX + 5.0) as i32 + 7) / 8 * 8;
+                        default_col = (((b.clamp(0.0, 500.0) * DIGIT_PX + 5.0) as i32 + 7) / 8 * 8).clamp(1, 4000);
                     }
                     if let Some(h) = num(&e, b"defaultRowHeight") {
                         default_row = pt_px(h);
@@ -605,10 +672,13 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                     });
                 }
                 b"col" => {
-                    let min = num(&e, b"min").unwrap_or(1.0) as u32;
-                    let max = (num(&e, b"max").unwrap_or(min as f64) as u32).min(max_cols);
+                    let min = num(&e, b"min").unwrap_or(1.0).max(1.0) as u32;
+                    let max = (num(&e, b"max").unwrap_or(min as f64).max(0.0) as u32).min(max_cols);
                     let px = if flag(&e, b"hidden") { 0 } else { num(&e, b"width").map_or(default_col, col_px) };
-                    for c in min.max(1)..=max {
+                    for c in min..=max {
+                        if col_sizes.len() >= MAX_AXIS_OVERRIDES {
+                            break;
+                        }
                         col_sizes.push((c - 1, px));
                     }
                 }
@@ -619,10 +689,12 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                     col = 0;
                     if row >= max_rows {
                         tail_until = Some(r.buffer_position().saturating_add(merge_budget));
-                    } else if flag(&e, b"hidden") {
-                        row_sizes.push((row, 0));
-                    } else if let Some(h) = num(&e, b"ht") {
-                        row_sizes.push((row, pt_px(h)));
+                    } else if row_sizes.len() < MAX_AXIS_OVERRIDES {
+                        if flag(&e, b"hidden") {
+                            row_sizes.push((row, 0));
+                        } else if let Some(h) = num(&e, b"ht") {
+                            row_sizes.push((row, pt_px(h)));
+                        }
                     }
                 }
                 b"c" => {
@@ -631,7 +703,7 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                     }
                     if row >= max_rows {
                         tail_until = Some(r.buffer_position().saturating_add(merge_budget));
-                    } else if col < max_cols && !strings.is_empty() && attr(&e, b"t").as_deref() == Some("s") {
+                    } else if col < max_cols && !strings.is_empty() && rich.len() < MAX_RICH_CELLS && attr(&e, b"t").as_deref() == Some("s") {
                         shared = Some((row, col));
                     }
                     if row < max_rows && styled && col < max_cols {
@@ -647,19 +719,34 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                             cells[col as usize] = s;
                         }
                     }
-                    col += 1;
+                    col = col.saturating_add(1);
                 }
-                b"mergeCell" => merges.extend(attr(&e, b"ref").and_then(|v| merge_ref(&v, max_rows, max_cols))),
+                b"mergeCell" if merges.len() < MAX_MERGES => {
+                    merges.extend(attr(&e, b"ref").and_then(|v| merge_ref(&v, max_rows, max_cols)));
+                }
                 b"v" => in_v = shared.is_some(),
                 b"conditionalFormatting" => {
-                    cf_ranges = attr(&e, b"sqref").unwrap_or_default().split_whitespace().filter_map(|v| merge_ref(v, max_rows, max_cols)).collect();
+                    cf_ranges = attr(&e, b"sqref")
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .filter_map(|v| merge_ref(v, max_rows, max_cols))
+                        .take(MAX_COND_RANGES)
+                        .collect();
                 }
                 b"colorScale" => cf_rule = Some((false, Vec::new(), Vec::new())),
                 b"dataBar" => cf_rule = Some((true, Vec::new(), Vec::new())),
-                b"cfvo" => cf_rule.iter_mut().for_each(|(_, v, _)| v.push(cfvo(&e))),
+                b"cfvo" => {
+                    if let Some((_, v, _)) = cf_rule.as_mut() {
+                        if v.len() < 16 {
+                            v.push(cfvo(&e));
+                        }
+                    }
+                }
                 b"color" => {
                     if let (Some((_, _, cs)), Some(c)) = (cf_rule.as_mut(), color(&e, theme)) {
-                        cs.push(c);
+                        if cs.len() < 16 {
+                            cs.push(c);
+                        }
                     }
                 }
                 n if AFTER_COND.contains(&n) => break true,
@@ -674,21 +761,21 @@ fn scan_sheet(pkg: &mut Package, part: &str, styled: bool, (max_rows, max_cols):
                         }
                         _ => None,
                     };
-                    if let Some(kind) = kind.filter(|_| !cf_ranges.is_empty()) {
+                    if let Some(kind) = kind.filter(|_| !cf_ranges.is_empty() && cond.len() < MAX_COND_RULES) {
                         cond.push(CondFormat { ranges: cf_ranges.clone(), kind });
                     }
                 }
             }
             Ok(Event::Text(t)) if in_v => {
                 if let (Some(at), Some(i)) = (shared.take(), t.trim().parse::<u32>().ok()) {
-                    if strings.contains_key(&i) {
+                    if strings.contains_key(&i) && rich.len() < MAX_RICH_CELLS {
                         rich.push((at, i));
                     }
                 }
                 in_v = false;
             }
             Ok(Event::End(e)) if e.local_name().as_ref().as_bytes() == b"c" => (shared, in_v) = (None, false),
-            Ok(Event::End(e)) if e.local_name().as_ref().as_bytes() == b"row" => row += 1,
+            Ok(Event::End(e)) if e.local_name().as_ref().as_bytes() == b"row" => row = row.saturating_add(1),
             Ok(Event::Eof) => break true,
             Err(_) => break false,
             _ => {}

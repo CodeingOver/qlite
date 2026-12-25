@@ -203,8 +203,9 @@ fn gzip_size(map: &FileBytes, kind: Kind) -> Option<u64> {
 
 /// A job that finds the size of the one file inside by decompressing it all (neither gzip nor
 /// bzip2 records it reliably: a gzip trailer holds it modulo 4 GB, and only for the last
-/// member).
+/// member). Stops past 1 GiB so a compression bomb cannot spin the background thread forever.
 fn count_size(packed: Packed) -> SizeJob {
+    const MAX_COUNT_BYTES: u64 = 1 << 30;
     Box::new(move |stop: &AtomicBool| {
         let mut d = packed.decoder();
         let mut buf = vec![0u8; 64 * 1024];
@@ -215,7 +216,12 @@ fn count_size(packed: Packed) -> SizeJob {
             }
             match d.read(&mut buf) {
                 Ok(0) => return Ok(n),
-                Ok(k) => n += k as u64,
+                Ok(k) => {
+                    n = n.saturating_add(k as u64);
+                    if n > MAX_COUNT_BYTES {
+                        return Err(());
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return Err(()),
             }

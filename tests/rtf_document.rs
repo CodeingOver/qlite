@@ -163,3 +163,20 @@ fn a_backslash_line_break_starts_a_new_paragraph_and_emoji_are_whole() {
     assert!(f.texts().iter().any(|t| t.contains('\u{1F600}')), "{:?}", f.texts());
     assert!(!f.texts().iter().any(|t| t.contains('\u{FFFD}')), "{:?}", f.texts());
 }
+
+#[test]
+fn hostile_listtext_breaks_deep_groups_and_extreme_params_do_not_panic() {
+    let dir = TempDir::new("rtf-hostile");
+    for sample in [
+        r"{\rtf1 a{\listtext\page}}",
+        r"{\rtf1 a{\listtext\sect}}",
+        "{\\rtf1 a{\\listtext\\\n}}",
+        r"{\rtf1\li-2147483648\fi-2147483648\cellx2147483647\cellx-2147483648 x\cell\row}",
+    ] {
+        let mut doc = open(&dir, sample);
+        let _ = view(&mut doc);
+    }
+    let deep = format!(r"{{\rtf1 {}hello{}}}", "{".repeat(5_000), "}".repeat(5_000));
+    let mut doc = open(&dir, &deep);
+    assert!(view(&mut doc).texts().iter().any(|t| t.contains("hello")));
+}

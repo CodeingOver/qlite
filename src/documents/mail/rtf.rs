@@ -12,6 +12,8 @@ const PREBUF: &[u8] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\f
 
 const LZFU: u32 = 0x7546_5A4C;
 const MELA: u32 = 0x414C_454D;
+/// Largest decompressed / extracted mail RTF body kept in memory.
+const MAX_RTF_OUT: usize = 32 << 20;
 
 /// The RTF inside a compressed RTF property.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -22,10 +24,10 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let comp_size = word(0) as usize;
     let raw_size = word(4) as usize;
     let kind = word(8);
-    let end = (comp_size + 4).min(data.len());
+    let end = comp_size.saturating_add(4).min(data.len());
     let input = &data[16..end.max(16)];
     match kind {
-        MELA => return Ok(input[..raw_size.min(input.len())].to_vec()),
+        MELA => return Ok(input[..raw_size.min(input.len()).min(MAX_RTF_OUT)].to_vec()),
         LZFU => {}
         _ => return Err("Unknown RTF compression".to_string()),
     }
@@ -44,6 +46,9 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
             if control & (1 << bit) == 0 {
                 let c = input[i];
                 i += 1;
+                if out.len() >= MAX_RTF_OUT {
+                    return Err("RTF body is too large".to_string());
+                }
                 out.push(c);
                 dict[wpos] = c;
                 wpos = (wpos + 1) % 4096;
@@ -59,6 +64,9 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                     break 'outer;
                 }
                 for k in 0..len {
+                    if out.len() >= MAX_RTF_OUT {
+                        return Err("RTF body is too large".to_string());
+                    }
                     let c = dict[(offset + k) % 4096];
                     out.push(c);
                     dict[wpos] = c;
@@ -91,23 +99,34 @@ struct Out {
 }
 
 impl Out {
+    fn full(&self) -> bool {
+        self.text.len().saturating_add(self.bytes.len()) >= MAX_RTF_OUT
+    }
     fn flush(&mut self) {
         if !self.bytes.is_empty() {
             let s = charset::decode_codepage(&self.bytes, self.codepage);
-            self.text.push_str(&s);
+            if self.text.len() < MAX_RTF_OUT {
+                self.text.push_str(&s);
+            }
             self.bytes.clear();
         }
     }
     fn push_str(&mut self, s: &str) {
         self.flush();
-        self.text.push_str(s);
+        if self.text.len() < MAX_RTF_OUT {
+            self.text.push_str(s);
+        }
     }
     fn push_byte(&mut self, b: u8) {
-        self.bytes.push(b);
+        if !self.full() {
+            self.bytes.push(b);
+        }
     }
     fn push_char(&mut self, c: char) {
         self.flush();
-        self.text.push(c);
+        if self.text.len() < MAX_RTF_OUT {
+            self.text.push(c);
+        }
     }
 }
 
@@ -136,22 +155,36 @@ pub fn text(rtf: &[u8]) -> String {
 }
 
 fn walk(rtf: &[u8], html: bool) -> String {
+    const MAX_STACK: usize = 512;
     let mut out = Out { text: String::new(), bytes: Vec::new(), codepage: 1252 };
     let mut stack: Vec<State> = Vec::new();
+    let mut overflow_depth = 0usize;
     let mut st = State { skip: false, htmlrtf: false, htmltag: false, uc: 1 };
     let mut skip_chars = 0;
     let mut high: Option<u32> = None;
     let mut group_start = false;
     for tok in Lexer::new(rtf) {
+        if out.full() {
+            break;
+        }
         let first = std::mem::replace(&mut group_start, false);
         let shown = |st: &State| !st.skip && (if html { st.htmltag || !st.htmlrtf } else { true });
         match tok {
             Tok::Open => {
-                stack.push(st);
+                if stack.len() < MAX_STACK {
+                    stack.push(st);
+                } else {
+                    overflow_depth += 1;
+                }
                 group_start = true;
                 st.htmltag = false;
             }
             Tok::Close => {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                    skip_chars = 0;
+                    continue;
+                }
                 st = stack.pop().unwrap_or(st);
                 skip_chars = 0;
             }
@@ -177,7 +210,7 @@ fn walk(rtf: &[u8], html: bool) -> String {
                     "u" => {
                         if shown(&st) {
                             let v = p.unwrap_or(0);
-                            let v = if v < 0 { v + 65536 } else { v } as u32;
+                            let v = if v < 0 { v.saturating_add(65536) } else { v }.max(0) as u32;
                             if let Some(c) = crate::documents::rtf::utf16_unit(&mut high, v) {
                                 out.push_char(c);
                             }

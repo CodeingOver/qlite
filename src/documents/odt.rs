@@ -25,6 +25,10 @@ const DEFAULT_BOX: (i32, i32) = (240, 140);
 const DEFAULT_PT: f32 = 12.0;
 /// Most rows or columns a repeat count may add (a table's trailing empty rows).
 const MAX_REPEAT: usize = 64;
+/// Deepest nested tables allowed before skipping inner tables.
+const MAX_TABLE_DEPTH: usize = 8;
+/// Most table cells expanded across a document (bounds nested repeated tables).
+const MAX_TABLE_CELLS: usize = 65_536;
 const LINK: Color = Color::hex(0x0563C1);
 
 fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
@@ -39,7 +43,13 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     }
     styles.add(&content);
     let body = content.path(&["body", "text"]).ok_or("The document has no text")?;
-    let mut parser = Parser { styles: &styles, counters: HashMap::new(), budget: Budget::for_all(ctx.show_all) };
+    let mut parser = Parser {
+        styles: &styles,
+        counters: HashMap::new(),
+        budget: Budget::for_all(ctx.show_all),
+        table_depth: 0,
+        table_cells: 0,
+    };
     let blocks = parser.blocks(body);
     let used = parser.budget.used();
     let mut flowed = parser.budget.finish(blocks);
@@ -58,6 +68,9 @@ fn twips(v: &str) -> Option<i32> {
     let v = v.trim();
     let split = v.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(v.len());
     let n: f32 = v[..split].trim().parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
     let per = match &v[split..] {
         "cm" => 1440.0 / 2.54,
         "mm" => 144.0 / 2.54,
@@ -67,7 +80,7 @@ fn twips(v: &str) -> Option<i32> {
         "px" => 15.0,
         _ => return None,
     };
-    Some((n * per).round() as i32)
+    Some((n * per).round().clamp(-1_000_000.0, 1_000_000.0) as i32)
 }
 
 fn color(v: &str) -> Option<Color> {
@@ -242,7 +255,7 @@ fn apply(props: RunProps, base: RunStyle) -> RunStyle {
 fn list_levels(st: &Node) -> Vec<Option<Level>> {
     let mut levels = vec![None; 10];
     for l in st.elems() {
-        let Some(i) = l.int("level").map(|v| (v - 1).clamp(0, 9) as usize) else { continue };
+        let Some(i) = l.int("level").map(|v| v.saturating_sub(1).clamp(0, 9) as usize) else { continue };
         let bullet = match l.name.as_str() {
             "list-level-style-bullet" => Some(bullet(l.attr("bullet-char").unwrap_or("\u{2022}"))),
             "list-level-style-number" => None,
@@ -257,7 +270,7 @@ fn list_levels(st: &Node) -> Vec<Option<Level>> {
             None => {
                 let before = props.and_then(|p| p.attr("space-before")).and_then(twips).unwrap_or(0);
                 let label = props.and_then(|p| p.attr("min-label-width")).and_then(twips);
-                (label.map(|w| before + w), label.map(|w| -w))
+                (label.map(|w| before.saturating_add(w)), label.map(|w| w.saturating_neg()))
             }
         };
         levels[i] = Some(Level {
@@ -313,6 +326,8 @@ struct Parser<'a> {
     /// Counters per list style and level.
     counters: HashMap<String, [i64; 10]>,
     budget: Budget,
+    table_depth: usize,
+    table_cells: usize,
 }
 
 impl Parser<'_> {
@@ -330,13 +345,23 @@ impl Parser<'_> {
             match n.name.as_str() {
                 "p" | "h" => out.push(Block::Para(self.para(n, None))),
                 "list" => self.list(n, None, 0, out),
-                "table" => out.push(Block::Table(self.table(n))),
+                "table" => self.push_table(n, out),
                 "section" | "index-body" | "index-title" | "table-of-content" | "illustration-index" | "alphabetical-index"
                 | "user-index" | "object-index" | "table-index" | "bibliography" | "change-start" | "deletion"
                 | "inserted" => self.blocks_into(n, out),
                 _ => {}
             }
         }
+    }
+
+    fn push_table(&mut self, t: &Node, out: &mut Vec<Block>) {
+        if self.table_depth >= MAX_TABLE_DEPTH || self.table_cells >= MAX_TABLE_CELLS {
+            return;
+        }
+        self.table_depth += 1;
+        let table = self.table(t);
+        self.table_depth -= 1;
+        out.push(Block::Table(table));
     }
 
     fn list(&mut self, list: &Node, inherited: Option<&str>, level: usize, out: &mut Vec<Block>) {
@@ -347,11 +372,14 @@ impl Parser<'_> {
         if level == 0 && list.attr("continue-numbering") != Some("true") && list.attr("continue-list").is_none() {
             let mut c = [0; 10];
             for (i, v) in c.iter_mut().enumerate() {
-                *v = starts[i] - 1;
+                *v = starts[i].saturating_sub(1);
             }
             self.counters.insert(key.clone(), c);
         }
         for item in list.elems() {
+            if self.budget.spent() {
+                break;
+            }
             let header = item.name == "list-header";
             if !header && item.name != "list-item" {
                 continue;
@@ -361,10 +389,10 @@ impl Parser<'_> {
                 let c = self.counters.entry(key.clone()).or_insert([0; 10]);
                 match item.int("start-value") {
                     Some(s) => c[level] = s,
-                    None => c[level] += 1,
+                    None => c[level] = c[level].saturating_add(1),
                 }
                 for (i, v) in c.iter_mut().enumerate().skip(level + 1) {
-                    *v = starts[i] - 1;
+                    *v = starts[i].saturating_sub(1);
                 }
                 let c = *c;
                 let def = levels.and_then(|l| l[level].as_ref());
@@ -384,13 +412,16 @@ impl Parser<'_> {
                 });
             }
             for n in item.elems() {
+                if self.budget.spent() {
+                    break;
+                }
                 match n.name.as_str() {
                     "p" | "h" => {
                         let pos = ListPos { style: style.clone(), level, label: label.take() };
                         out.push(Block::Para(self.para(n, Some(&pos))));
                     }
                     "list" => self.list(n, style.as_deref(), (level + 1).min(9), out),
-                    "table" => out.push(Block::Table(self.table(n))),
+                    "table" => self.push_table(n, out),
                     _ => {}
                 }
             }
@@ -403,12 +434,12 @@ impl Parser<'_> {
             run = heading_look(p.int("outline-level").unwrap_or(1)).over(run);
         }
         let mut indent = props.indent.unwrap_or(0);
-        let mut hanging = -props.first.unwrap_or(0).min(0);
+        let mut hanging = props.first.unwrap_or(0).min(0).saturating_neg();
         let mut label = None;
         if let Some(pos) = list {
             let lvl = pos.style.as_deref().and_then(|s| self.styles.lists.get(s)).and_then(|l| l[pos.level].as_ref());
             indent = lvl.and_then(|l| l.indent).unwrap_or(720 * (pos.level as i32 + 1)).max(indent);
-            hanging = lvl.and_then(|l| l.first).map_or(360, |f| -f.min(0));
+            hanging = lvl.and_then(|l| l.first).map_or(360, |f| f.min(0).saturating_neg());
             label = pos.label.clone().filter(|l| !l.is_empty()).map(|l| (l, run));
         }
         let mut inlines = Vec::new();
@@ -548,6 +579,9 @@ impl Parser<'_> {
 
     fn table_parts(&mut self, n: &Node, grid: &mut Vec<i32>, rows: &mut Vec<Vec<Cell>>) {
         for e in n.elems() {
+            if self.budget.spent() || self.table_cells >= MAX_TABLE_CELLS {
+                break;
+            }
             match e.name.as_str() {
                 "table-column" => {
                     let rep = (e.int("number-columns-repeated").unwrap_or(1).max(1) as usize).min(MAX_REPEAT);
@@ -561,6 +595,9 @@ impl Parser<'_> {
                 "table-row" => {
                     let rep = (e.int("number-rows-repeated").unwrap_or(1).max(1) as usize).min(MAX_REPEAT);
                     for _ in 0..rep {
+                        if self.budget.spent() || self.table_cells >= MAX_TABLE_CELLS {
+                            break;
+                        }
                         let row = self.row(e);
                         rows.push(row);
                     }
@@ -577,10 +614,17 @@ impl Parser<'_> {
     fn row(&mut self, r: &Node) -> Vec<Cell> {
         let mut cells = Vec::new();
         for c in r.elems().filter(|e| e.name == "table-cell") {
+            if self.budget.spent() || self.table_cells >= MAX_TABLE_CELLS {
+                break;
+            }
             let span = c.int("number-columns-spanned").unwrap_or(1).clamp(1, 64) as usize;
             let shade = c.attr("style-name").and_then(|s| self.styles.def("table-cell", s)).and_then(|d| d.shade);
             let rep = (c.int("number-columns-repeated").unwrap_or(1).max(1) as usize).min(MAX_REPEAT);
             for _ in 0..rep {
+                if self.budget.spent() || self.table_cells >= MAX_TABLE_CELLS {
+                    break;
+                }
+                self.table_cells += 1;
                 cells.push(Cell { span, shade, blocks: self.blocks(c) });
             }
         }

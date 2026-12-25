@@ -245,7 +245,7 @@ impl Check {
             cur.push(c);
             let Component::Normal(_) = c else { continue };
             let Ok(meta) = std::fs::symlink_metadata(&cur) else { return Target::Never };
-            if !meta.is_symlink() {
+            if !is_link(&cur, &meta) {
                 continue;
             }
             if hops >= MAX_HOPS {
@@ -384,16 +384,62 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whether `path` is a symbolic link or (on Windows) an NTFS junction / name-surrogate reparse point.
+fn is_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            },
+        };
+        const NAME_SURROGATE: u32 = 0x2000_0000;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            return false;
+        }
+        let Ok(probe) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+        else {
+            // Fail closed: treat an unreadable reparse point as a link so walk() refuses it.
+            return true;
+        };
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+        if unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.is_err() {
+            return true;
+        }
+        tag.ReparseTag & NAME_SURROGATE != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// True if the file at `path` has a Mark of the Web from the Internet or Restricted zone: it was
 /// downloaded, or saved from an email. Read from its `Zone.Identifier` stream; off Windows,
 /// where there are no streams, nothing has one.
 pub fn from_internet(path: &Path) -> bool {
+    use std::io::Read;
     if !cfg!(windows) {
         return false;
     }
     let mut stream = path.as_os_str().to_owned();
     stream.push(crate::copy_out::ZONE_STREAM);
-    let Ok(bytes) = super::file_access::read(Path::new(&stream)) else { return false };
+    let Ok(f) = super::file_access::open(Path::new(&stream)) else { return false };
+    let mut bytes = Vec::new();
+    if f.take(crate::copy_out::MARK_CAP as u64 + 1).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(crate::copy_out::MARK_CAP)]).into_owned();
     crate::copy_out::zone_id(&text).is_some_and(|z| z >= crate::copy_out::INTERNET)
 }

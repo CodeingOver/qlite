@@ -153,3 +153,25 @@ fn a_table_past_the_row_cap_offers_show_all_and_then_shows_every_row() {
     let t = texts(&mut doc);
     assert!(t.iter().any(|x| x == "Linus"), "{t:?}");
 }
+
+#[test]
+fn rowid_column_past_max_cols_does_not_over_allocate() {
+    let dir = TempDir::new("sqlite-wide-rowid");
+    let mut cols: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    cols.push("id INTEGER PRIMARY KEY".to_string());
+    let sql = format!("CREATE TABLE wide({})", cols.join(","));
+    let schema = [(1, record(&[V::Text("table"), V::Text("wide"), V::Text("wide"), V::Int(2), V::Text(&sql)]))];
+    let mut db = leaf(&schema, 100);
+    db[..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+    db[56..60].copy_from_slice(&1u32.to_be_bytes());
+    db.extend(leaf(&[(42, record(&[V::Text("first")]))], 0));
+    let p = dir.join("wide.db");
+    std::fs::write(&p, &db).unwrap();
+    let ctx = OpenContext { max_cols: 4, ..OpenContext::default() };
+    let mut doc = documents::open(&p, &ctx);
+    assert!(doc.select_tab(1));
+    let t = texts(&mut doc);
+    assert!(t.iter().any(|x| x == "first"), "{t:?}");
+    assert!(!t.iter().any(|x| x == "42"), "rowid past max_cols is not shown: {t:?}");
+}

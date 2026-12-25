@@ -360,9 +360,10 @@ pub fn private_copy(b: &[u8], names: &[String], faces: &[Face]) -> Option<Vec<u8
 /// English (US) records: in the symbol encoding for a symbol font (Wingdings), whose names GDI
 /// only reads from there.
 fn rename_table(old: &[u8], names: &[(u16, String)], symbol: bool) -> Vec<u8> {
+    use std::borrow::Cow;
     let count = u16_at(old, 2).unwrap_or(0) as usize;
     let strings = u16_at(old, 4).unwrap_or(0) as usize;
-    let mut recs: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::new();
+    let mut recs: Vec<(u16, u16, u16, u16, Cow<'_, [u8]>)> = Vec::new();
     for i in 0..count.min(4096) {
         let r = 6 + 12 * i;
         let (Some(pid), Some(eid), Some(lang), Some(nid), Some(len), Some(off)) =
@@ -373,12 +374,14 @@ fn rename_table(old: &[u8], names: &[(u16, String)], symbol: bool) -> Vec<u8> {
         if RENAMED.contains(&nid) {
             continue;
         }
-        if let Some(data) = old.get(strings + off as usize..strings + off as usize + len as usize) {
-            recs.push((pid, eid, lang, nid, data.to_vec()));
+        let Some(start) = strings.checked_add(off as usize) else { continue };
+        let Some(end) = start.checked_add(len as usize) else { continue };
+        if let Some(data) = old.get(start..end) {
+            recs.push((pid, eid, lang, nid, Cow::Borrowed(data)));
         }
     }
     for (id, s) in names {
-        recs.push((3, u16::from(!symbol), 0x409, *id, s.encode_utf16().flat_map(u16::to_be_bytes).collect()));
+        recs.push((3, u16::from(!symbol), 0x409, *id, Cow::Owned(s.encode_utf16().flat_map(u16::to_be_bytes).collect())));
     }
     recs.sort_by_key(|r| (r.0, r.1, r.2, r.3));
     // String offsets are 16-bit: the new names' strings go first, and old strings that would
@@ -387,13 +390,13 @@ fn rename_table(old: &[u8], names: &[(u16, String)], symbol: bool) -> Vec<u8> {
     let mut at = vec![None; recs.len()];
     for pass in [true, false] {
         for (i, r) in recs.iter().enumerate() {
-            if (r.0 == 3 && r.2 == 0x409 && RENAMED.contains(&r.3)) == pass && data.len() + r.4.len() <= 0xFFFF {
+            if (r.0 == 3 && r.2 == 0x409 && RENAMED.contains(&r.3)) == pass && data.len().saturating_add(r.4.len()) <= 0xFFFF {
                 at[i] = Some(data.len());
                 data.extend_from_slice(&r.4);
             }
         }
     }
-    let kept: Vec<(usize, &(u16, u16, u16, u16, Vec<u8>))> = recs.iter().enumerate().filter(|(i, _)| at[*i].is_some()).collect();
+    let kept: Vec<(usize, &(u16, u16, u16, u16, Cow<'_, [u8]>))> = recs.iter().enumerate().filter(|(i, _)| at[*i].is_some()).collect();
     let mut head = Vec::new();
     for v in [0u16, kept.len() as u16, (6 + 12 * kept.len()) as u16] {
         head.extend_from_slice(&v.to_be_bytes());

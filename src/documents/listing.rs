@@ -863,14 +863,22 @@ fn unpack(extract: &Extract, plan: &[(String, Vec<String>)], staging: &Path, job
             File::options().write(true).create_new(true).open(&p).ok().map(|f| (p, f))
         });
         let Some((path, f)) = made else { return Err(format!("Couldn't unpack {shown}")) };
-        job.made.lock().unwrap_or_else(|p| p.into_inner()).files.push(path);
+        job.made.lock().unwrap_or_else(|p| p.into_inner()).files.push(path.clone());
         let mut w = BufWriter::new(f);
         let mut out = Capped { out: &mut w, written: 0, cap: COPY_CAP - total.min(COPY_CAP) };
         let copied = std::io::copy(data, &mut out).and_then(|_| out.flush());
-        total += out.written;
+        total = total.saturating_add(out.written);
+        drop(w);
         match copied {
             Ok(()) => files += 1,
-            Err(e) => skipped.push(format!("{shown} ({})", unpack_error(&e))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                let mut made = job.made.lock().unwrap_or_else(|p| p.into_inner());
+                if made.files.last() == Some(&path) {
+                    made.files.pop();
+                }
+                skipped.push(format!("{shown} ({})", unpack_error(&e)));
+            }
         }
         Ok(())
     })?;
@@ -947,6 +955,11 @@ fn date(e: &Entry) -> String {
     }
 }
 
+/// Deepest folder nesting expanded into synthetic parent rows (bounds quadratic path growth).
+const MAX_FOLDER_DEPTH: usize = 64;
+/// Total synthetic folder path bytes allowed when building the listing tree.
+const MAX_TREE_PATH_BYTES: usize = 64 << 20;
+
 /// The rows of `entries` as a tree: each folder once, above what it holds, whether or not
 /// the archive has an entry of its own for it. `complete` (every entry was read) lets
 /// folders show the size of what they hold.
@@ -956,21 +969,28 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
     let mut rows: Vec<Row> = Vec::with_capacity(keyed.len());
     let mut sizes: Vec<Option<u64>> = Vec::with_capacity(keyed.len());
     let mut tally = Tally::default();
+    let mut path_bytes = 0usize;
+    let max_rows = keyed.len().saturating_add(65_536);
     // The folders the last row is in: their path parts and row index.
     let mut open: Vec<(&str, usize)> = Vec::new();
     for ((p, is_dir), e) in &keyed {
         if p.is_empty() {
             continue; // "/" or "./": nothing to show
         }
-        let folders = if *is_dir { &p[..] } else { &p[..p.len() - 1] };
+        let raw_folders = if *is_dir { &p[..] } else { &p[..p.len() - 1] };
+        let folders = &raw_folders[..raw_folders.len().min(MAX_FOLDER_DEPTH)];
         let same = open.iter().zip(folders).take_while(|((a, _), b)| a == *b).count();
         open.truncate(same);
         for (k, part) in folders.iter().enumerate().skip(same) {
-            let own = *is_dir && k + 1 == folders.len();
+            if rows.len() >= max_rows || path_bytes >= MAX_TREE_PATH_BYTES {
+                break;
+            }
+            let own = *is_dir && k + 1 == raw_folders.len();
+            let path = folders[..=k].join("/");
+            path_bytes = path_bytes.saturating_add(path.len()).saturating_add(part.len());
             open.push((part, rows.len()));
             tally.dirs += 1;
             sizes.push(Some(0));
-            let path = folders[..=k].join("/");
             rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size: String::new(), date: if own { date(e) } else { String::new() }, path });
         }
         if *is_dir {
@@ -979,10 +999,10 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
         tally.files += 1;
         let size = e.size;
         if let Some(n) = size {
-            tally.bytes += n;
+            tally.bytes = tally.bytes.saturating_add(n);
             for &(_, at) in &open {
                 if let Some(total) = &mut sizes[at] {
-                    *total += n;
+                    *total = total.saturating_add(n);
                 }
             }
         } else {
@@ -991,7 +1011,12 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             }
         }
         sizes.push(size);
-        rows.push(Row { name: p[p.len() - 1].to_string(), depth: open.len(), is_dir: false, size: String::new(), date: date(e), path: e.name.clone() });
+        let leaf = if raw_folders.len() > MAX_FOLDER_DEPTH {
+            p[MAX_FOLDER_DEPTH..].join("/")
+        } else {
+            p[p.len() - 1].to_string()
+        };
+        rows.push(Row { name: leaf, depth: open.len(), is_dir: false, size: String::new(), date: date(e), path: e.name.clone() });
     }
     for (row, size) in rows.iter_mut().zip(sizes) {
         if let Some(n) = size.filter(|_| complete || !row.is_dir) {
@@ -1135,14 +1160,14 @@ impl Listing {
         let counting = self.shared.phase.load(Relaxed) != DONE;
         let uncounted = self.shared.uncounted.load(Relaxed);
         let plus = if (counting && more > 0) || uncounted { "+" } else { "" };
-        let files = self.tally.files + more - more_dirs;
-        let dirs = self.tally.dirs + more_dirs;
+        let files = self.tally.files.saturating_add(more - more_dirs);
+        let dirs = self.tally.dirs.saturating_add(more_dirs);
         let count = |n: usize, one: &str, many: &str| format!("{n}{plus} {}", if n == 1 { one } else { many });
         let mut s = count(files, "file", "files");
         if dirs > 0 {
             s = format!("{s} in {}", count(dirs, "folder", "folders"));
         }
-        let bytes = self.tally.bytes + self.shared.more_bytes.load(Relaxed);
+        let bytes = self.tally.bytes.saturating_add(self.shared.more_bytes.load(Relaxed));
         if bytes > 0 && !self.late_size {
             s = format!("{s}, {}{plus}", size_text(bytes));
         }

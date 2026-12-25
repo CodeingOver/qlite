@@ -556,7 +556,7 @@ impl<'a> Builder<'a> {
     fn block(&self) -> BlockStyle {
         let mut b = BlockStyle::default();
         for f in &self.frames {
-            b.indent += f.block.indent;
+            b.indent = b.indent.saturating_add(f.block.indent);
             if f.block.align.is_some() {
                 b.align = f.block.align;
             }
@@ -901,7 +901,7 @@ impl<'a> Builder<'a> {
             return Some(labels::depth_bullet(depth).to_string());
         }
         let n = l.next;
-        l.next += 1;
+        l.next = l.next.saturating_add(1);
         Some(match l.kind {
             'a' => format!("{}.", labels::alpha(n).to_ascii_lowercase()),
             'A' => format!("{}.", labels::alpha(n)),
@@ -1122,7 +1122,12 @@ fn font_size(v: &str, current: Option<f32>) -> Option<f32> {
 fn width_of(v: Option<&str>) -> Option<i32> {
     let v = v?.trim();
     if let Some(p) = v.strip_suffix('%') {
-        return p.trim().parse::<f32>().ok().filter(|p| *p > 0.0).map(|p| -(p.round() as i32));
+        return p
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| -(p.round().clamp(1.0, 100.0) as i32));
     }
     if let Some(tw) = css_twips(v) {
         return Some(tw / 15).filter(|n| *n > 0);
@@ -1145,9 +1150,10 @@ fn grid(widths: &[Vec<(usize, Option<i32>)>]) -> Vec<i32> {
         let mut g = Vec::new();
         for (span, w) in row {
             let w = w.expect("checked above");
-            let tw = if pct { -w * 1000 } else { w * 15 };
-            for _ in 0..*span {
-                g.push(tw / *span as i32);
+            let span = (*span).max(1);
+            let tw = if pct { w.saturating_neg().saturating_mul(1000) } else { w.saturating_mul(15) };
+            for _ in 0..span {
+                g.push(tw / span as i32);
             }
         }
         return g;

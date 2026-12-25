@@ -220,17 +220,17 @@ impl Flow<'_> {
         }
         // Column widths: the grid's, scaled down to fit; equal shares if it has none.
         let mut cols: Vec<i32> = (0..ncols).map(|i| t.grid.get(i).copied().unwrap_or(0).max(0)).collect();
-        let total: i32 = cols.iter().sum();
+        let total: i64 = cols.iter().map(|&w| w as i64).sum();
         if total == 0 || cols.contains(&0) {
             cols = vec![width / ncols as i32; ncols];
         } else {
-            let px_total = self.tw(total).max(1);
+            let px_total = self.tw(total.min(i32::MAX as i64) as i32).max(1);
             let target = px_total.min(width);
-            let mut acc = 0;
-            let mut prev = 0;
+            let mut acc = 0i64;
+            let mut prev = 0i32;
             for w in cols.iter_mut() {
                 acc += *w as i64;
-                let edge = (acc * target as i64 / total as i64) as i32;
+                let edge = (acc * target as i64 / total) as i32;
                 *w = edge - prev;
                 prev = edge;
             }

@@ -15,10 +15,13 @@ mod numfmt;
 mod xlsx_formats;
 
 use std::{
-    collections::HashMap,
-    io::BufReader,
+    collections::{HashMap, HashSet},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 use calamine::{
@@ -117,15 +120,21 @@ impl CellText {
     }
 }
 
+/// Largest single cell's display text kept in memory.
+const MAX_CELL_BYTES: usize = 64 * 1024;
+/// Largest total cell text kept across one sheet (caps repeated shared-string cloning).
+const MAX_SHEET_TEXT_BYTES: usize = 64 << 20;
+
 #[derive(Default)]
 struct Cells {
     rows: Vec<Vec<Option<CellText>>>,
     cols: usize,
+    text_bytes: usize,
     merges: Vec<Merge>,
     /// Rows and columns frozen at the top and left.
     frozen: (usize, usize),
     /// Cells whose text mixes fonts, with its runs.
-    rich: HashMap<(u32, u32), Box<[Run]>>,
+    rich: HashMap<(u32, u32), Arc<[Run]>>,
     /// Colour-scale fills and data bars.
     cond: HashMap<(u32, u32), CondLook>,
     /// Each cell's style index by row then column, and each style's fill, font and borders;
@@ -177,10 +186,25 @@ impl Cells {
         })
     }
 
-    fn put(&mut self, row: usize, col: usize, cell: CellText) {
+    /// Stores `cell` if within the sheet's text-byte cap. Returns `false` once the cap is hit.
+    fn put(&mut self, row: usize, col: usize, mut cell: CellText) -> bool {
         if cell.text.is_empty() {
-            return;
+            return true;
         }
+        if cell.text.len() > MAX_CELL_BYTES {
+            let mut cut = MAX_CELL_BYTES;
+            while cut > 0 && !cell.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cell.text.truncate(cut);
+            cell.text.push('\u{2026}');
+            cell.text.shrink_to_fit();
+        }
+        if self.text_bytes.saturating_add(cell.text.len()) > MAX_SHEET_TEXT_BYTES {
+            self.more = true;
+            return false;
+        }
+        self.text_bytes = self.text_bytes.saturating_add(cell.text.len());
         if self.rows.len() <= row {
             self.rows.resize_with(row + 1, Vec::new);
         }
@@ -190,6 +214,7 @@ impl Cells {
         }
         r[col] = Some(cell);
         self.cols = self.cols.max(col + 1);
+        true
     }
 }
 
@@ -276,6 +301,8 @@ impl GridSource for Cells {
 /// (which Excel stores after all the rows). A sheet longer than this shows its merges once
 /// the background read of the rest gets there.
 const FIRST_MERGE_BUDGET: u64 = 2 << 20;
+/// Cap on sheet XML scanned past the row cap during full/background reads.
+const FULL_MERGE_BUDGET: u64 = 64 << 20;
 
 /// Largest xls or ods file read: calamine loads those whole, so a bigger one could take the
 /// Viewer far past its RAM budget. Bigger ones get a File card.
@@ -287,22 +314,128 @@ pub const MAX_WHOLE_READ: u64 = 5 << 20;
 /// stream, so they have no such limit.)
 pub const MAX_UNPACKED: u64 = 64 << 20;
 
+/// Normalises an archive entry path to lowercase forward-slash relative form.
+fn norm_part(name: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in name.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+/// Resolves an OOXML relationship `target` relative to `base_dir` (e.g. `"xl/"` or `""`).
+fn resolve_target(base_dir: &str, target: &str) -> String {
+    if target.starts_with('/') || target.starts_with('\\') {
+        norm_part(target)
+    } else {
+        norm_part(&format!("{base_dir}{target}"))
+    }
+}
+
+/// Reads an OOXML `.rels` part (bounded to 4 MiB) and returns `(type_uri, resolved_target)`.
+fn read_rels_part<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    rels_name: &str,
+    base_dir: &str,
+) -> Vec<(String, String)> {
+    const MAX_RELS_BYTES: u64 = 4 << 20;
+    let idx = (0..zip.len()).find(|&i| matches!(zip.name_for_index(i), Some(Ok(n)) if norm_part(&n) == rels_name));
+    let Some(i) = idx else { return Vec::new() };
+    let Ok(part) = zip.by_index(i) else { return Vec::new() };
+    let mut xml = Vec::new();
+    if part.take(MAX_RELS_BYTES + 1).read_to_end(&mut xml).is_err() || xml.len() as u64 > MAX_RELS_BYTES {
+        return Vec::new();
+    }
+    let mut r = quick_xml::Reader::from_reader(xml.as_slice());
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match r.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e))
+                if e.local_name().as_ref().as_bytes() == b"Relationship" =>
+            {
+                let (mut ty, mut target, mut external) = (String::new(), String::new(), false);
+                for a in e.attributes().flatten() {
+                    let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                    match a.key.local_name().as_ref().as_bytes() {
+                        b"Type" => ty = v.into_owned(),
+                        b"Target" => target = v.into_owned(),
+                        b"TargetMode" => external = v.eq_ignore_ascii_case("external"),
+                        _ => {}
+                    }
+                }
+                if !external && !target.is_empty() {
+                    out.push((ty.to_ascii_lowercase(), resolve_target(base_dir, &target)));
+                }
+                if out.len() >= 10_000 {
+                    break;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
 /// Refuses a zip-packed workbook with a part that is read whole and unpacks past
 /// [`MAX_UNPACKED`]. Anything else, also a file that isn't a zip, is left for the reader.
 fn check_unpacked(path: &Path) -> Result<(), String> {
     let Ok(file) = crate::documents::file_access::open(path) else { return Ok(()) };
     let Ok(mut zip) = zip::ZipArchive::new(BufReader::new(file)) else { return Ok(()) };
-    let whole = |name: &str| {
-        let name = name.to_ascii_lowercase();
-        !name.contains("/worksheets/") && (name.ends_with(".xml") || name.ends_with(".bin") || name.ends_with(".rels"))
+    let is_whole_kind = matches!(kind(path), Kind::Whole);
+    let mut worksheet_targets: HashSet<String> = HashSet::new();
+    let mut non_worksheet_targets: HashSet<String> = HashSet::new();
+    if !is_whole_kind {
+        // Inspect package and workbook rels so non-worksheet parts cannot hide under
+        // `/worksheets/` or with non-`.xml` extensions to bypass `MAX_UNPACKED`.
+        let mut wb_part = "xl/workbook.xml".to_string();
+        for (ty, target) in read_rels_part(&mut zip, "_rels/.rels", "") {
+            if ty.ends_with("/officedocument") {
+                wb_part = target.clone();
+            }
+            non_worksheet_targets.insert(target);
+        }
+        let (wb_dir, wb_file) = match wb_part.rsplit_once('/') {
+            Some((d, f)) => (format!("{d}/"), f),
+            None => (String::new(), wb_part.as_str()),
+        };
+        let wb_rels = format!("{wb_dir}_rels/{wb_file}.rels");
+        for (ty, target) in read_rels_part(&mut zip, &wb_rels, &wb_dir) {
+            if ty.ends_with("/worksheet") {
+                worksheet_targets.insert(target);
+            } else {
+                non_worksheet_targets.insert(target);
+            }
+        }
+    }
+    let whole = |raw: &str| {
+        let name = norm_part(raw);
+        if is_whole_kind {
+            name.ends_with(".xml") || name.ends_with(".rels")
+        } else {
+            non_worksheet_targets.contains(&name)
+                || (!worksheet_targets.contains(&name)
+                    && (name.ends_with(".xml") || name.ends_with(".bin") || name.ends_with(".rels")))
+        }
     };
     let read_whole: Vec<usize> =
         (0..zip.len()).filter(|&i| matches!(zip.name_for_index(i), Some(Ok(n)) if whole(&n))).collect();
+    let mut total_whole = 0u64;
     for i in read_whole {
-        // The reader stops with an error at the size the directory gives, so a part can't
-        // unpack to more than it says here.
-        if zip.by_index_raw(i).is_ok_and(|part| part.size() > MAX_UNPACKED) {
-            return Err("This workbook is too large to preview".to_string());
+        if let Ok(part) = zip.by_index_raw(i) {
+            let sz = part.size();
+            total_whole = total_whole.saturating_add(sz);
+            if sz > MAX_UNPACKED || total_whole > MAX_UNPACKED * 4 {
+                return Err("This workbook is too large to preview".to_string());
+            }
         }
     }
     Ok(())
@@ -332,7 +465,7 @@ type FirstLoad = (Vec<String>, Cells);
 fn load_first(path: &Path, name: Option<&str>, max_rows: usize, max_cols: usize, bg: Host) -> Result<FirstLoad, String> {
     let go_on = AtomicBool::new(false);
     if max_rows <= FIRST_ROWS || matches!(kind(path), Kind::Whole) {
-        return load(path, name, max_rows, max_cols, u64::MAX, &go_on);
+        return load(path, name, max_rows, max_cols, FULL_MERGE_BUDGET, &go_on);
     }
     let (sheets, mut cells) = load(path, name, FIRST_ROWS, max_cols, FIRST_MERGE_BUDGET, &go_on)?;
     if !cells.more {
@@ -341,7 +474,7 @@ fn load_first(path: &Path, name: Option<&str>, max_rows: usize, max_cols: usize,
     let name = name.map(str::to_string).or_else(|| sheets.first().cloned());
     let path = path.to_path_buf();
     // The document may go (another file, another tab): the read then stops at the next cell.
-    let rest = bg.start("sheet rows", move |stop| load(&path, name.as_deref(), max_rows, max_cols, u64::MAX, stop).ok().map(|(_, c)| c));
+    let rest = bg.start("sheet rows", move |stop| load(&path, name.as_deref(), max_rows, max_cols, FULL_MERGE_BUDGET, stop).ok().map(|(_, c)| c));
     // No thread to be had: the first rows are all it shows.
     cells.rest = rest.ok();
     Ok((sheets, cells))
@@ -480,8 +613,8 @@ fn whole_cells(range: &calamine::Range<Data>, max_rows: usize, max_cols: usize) 
         let (r, c) = (r0 as usize + r, c0 as usize + c);
         if r >= max_rows {
             cells.more = true;
-        } else if c < max_cols {
-            cells.put(r, c, display(&data_ref(v), None));
+        } else if c < max_cols && !cells.put(r, c, display(&data_ref(v), None)) {
+            break;
         }
     }
     cells
@@ -610,7 +743,9 @@ fn stream<'a, 'f>(
         }
         if (c as usize) < max_cols {
             seen(r, c, cell.get_value());
-            cells.put(r as usize, c as usize, display(cell.get_value(), format_of(r, c)));
+            if !cells.put(r as usize, c as usize, display(cell.get_value(), format_of(r, c))) {
+                break;
+            }
         }
     }
     Ok(cells)

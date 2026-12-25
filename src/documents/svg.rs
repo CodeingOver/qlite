@@ -70,15 +70,25 @@ impl Svg {
 /// absolute path, `\\server\share` too, and Windows would sign in to that server with this
 /// user's credentials.
 fn pictures(links: Option<&Check>) -> usvg::ImageHrefResolver<'_> {
+    const MAX_SVG_PICTURE: u64 = 16 << 20;
+    const MAX_SVG_TOTAL_PICTURES: usize = 32 << 20;
     let decode = usvg::ImageHrefResolver::default_data_resolver();
+    let total = std::sync::atomic::AtomicUsize::new(0);
     usvg::ImageHrefResolver {
         resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
         resolve_string: Box::new(move |href, opt| {
             let links = links?;
+            let used = total.load(std::sync::atomic::Ordering::Relaxed);
+            let rem = MAX_SVG_TOTAL_PICTURES.saturating_sub(used);
+            if rem == 0 {
+                return None;
+            }
             let path = links.file(href)?;
+            let cap = MAX_SVG_PICTURE.min(rem as u64);
             // Read here (through the check, so a Viewer in an AppContainer gets it from the
             // Helper), then decoded as usvg would: "text/plain" makes it look at the bytes.
-            let bytes = links.read_picture(&path, u64::MAX)?;
+            let bytes = links.read_picture(&path, cap)?;
+            total.fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
             decode("text/plain", Arc::new(bytes), opt)
         }),
     }

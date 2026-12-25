@@ -474,8 +474,8 @@ fn parse_frac(chars: &[char]) -> Option<Frac> {
 fn format_frac(a: f64, f: &Frac) -> String {
     let (mut whole, part) = if f.whole { (a.trunc(), a.fract()) } else { (0.0, a) };
     let (mut num, den) = match f.den {
-        Den::Fixed(d) => ((part * d as f64).round() as u64, d),
-        Den::Digits(n) => best_fraction(part, 10u64.pow(n as u32) - 1),
+        Den::Fixed(d) => ((part * d as f64).round() as u64, d.max(1)),
+        Den::Digits(n) => best_fraction(part, 10u64.pow(n.clamp(1, 9) as u32) - 1),
     };
     if f.whole && num == den {
         whole += 1.0;
@@ -483,13 +483,14 @@ fn format_frac(a: f64, f: &Frac) -> String {
     }
     let den_w = match f.den {
         Den::Fixed(d) => d.to_string().len(),
-        Den::Digits(n) => n,
+        Den::Digits(n) => n.min(64),
     };
-    let blank = " ".repeat(f.num_w + 1 + den_w);
+    let num_w = f.num_w.min(64);
+    let blank = " ".repeat(num_w + 1 + den_w);
     let frac = if num == 0 && f.whole {
         blank.clone()
     } else {
-        format!("{num:>nw$}/{den:<dw$}", nw = f.num_w, dw = den_w)
+        format!("{num:>nw$}/{den:<dw$}", nw = num_w, dw = den_w)
     };
     if !f.whole {
         return frac;
@@ -502,22 +503,63 @@ fn format_frac(a: f64, f: &Frac) -> String {
 }
 
 /// The fraction nearest to `x` (0 <= x < 1, or any `x` when there is no whole part) with a
-/// denominator of at most `max_den`.
+/// denominator of at most `max_den`, computed via continued-fraction convergents in O(log max_den).
 fn best_fraction(x: f64, max_den: u64) -> (u64, u64) {
-    let mut best = (x.round() as u64, 1u64);
-    let mut best_err = (x - best.0 as f64).abs();
-    for d in 2..=max_den.max(1) {
-        let n = (x * d as f64).round();
-        let err = (x - n / d as f64).abs();
-        if err < best_err - 1e-12 {
-            best = (n as u64, d);
-            best_err = err;
-            if err == 0.0 {
+    let max_den = max_den.max(1);
+    if !x.is_finite() || x <= 0.0 {
+        return (0, 1);
+    }
+    let whole = x.floor();
+    let frac = x - whole;
+    let (p, q) = if frac <= 1e-15 {
+        (0u64, 1u64)
+    } else if frac >= 1.0 - 1e-15 {
+        (1u64, 1u64)
+    } else {
+        let (mut p_prev, mut q_prev) = (1u64, 0u64);
+        let (mut p_curr, mut q_curr) = (0u64, 1u64);
+        let mut rem = frac;
+        let mut chosen = None;
+        for _ in 0..64 {
+            if rem <= 1e-15 {
                 break;
             }
+            let inv = 1.0 / rem;
+            if !inv.is_finite() {
+                break;
+            }
+            let a_f = inv.floor();
+            let q_next = if a_f >= max_den as f64 {
+                None
+            } else {
+                let a = a_f as u64;
+                a.checked_mul(q_curr).and_then(|v| v.checked_add(q_prev)).filter(|&q| q <= max_den)
+            };
+            let Some(q_n) = q_next else {
+                let k = (max_den - q_prev) / q_curr;
+                if k > 0 {
+                    let p_semi = k.saturating_mul(p_curr).saturating_add(p_prev);
+                    let q_semi = k.saturating_mul(q_curr).saturating_add(q_prev);
+                    let err_curr = (frac - p_curr as f64 / q_curr as f64).abs();
+                    let err_semi = (frac - p_semi as f64 / q_semi as f64).abs();
+                    if err_semi + 1e-12 < err_curr {
+                        chosen = Some((p_semi, q_semi));
+                    }
+                }
+                break;
+            };
+            let a = a_f as u64;
+            let p_n = a.saturating_mul(p_curr).saturating_add(p_prev);
+            p_prev = p_curr;
+            q_prev = q_curr;
+            p_curr = p_n;
+            q_curr = q_n;
+            rem = inv - a_f;
         }
-    }
-    best
+        chosen.unwrap_or((p_curr, q_curr))
+    };
+    let whole_u = if whole >= u64::MAX as f64 { u64::MAX } else { whole as u64 };
+    (whole_u.saturating_mul(q).saturating_add(p), q)
 }
 
 /// `m` means minutes right after an hour or right before a second, months otherwise.
@@ -542,20 +584,27 @@ const MONTHS: [&str; 12] = [
 const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 fn format_date(sec: &Section, v: f64, date1904: bool) -> String {
-    let sub_digits = sec.toks.iter().find_map(|t| if let Tok::SubSecond(n) = t { Some(*n) } else { None }).unwrap_or(0);
+    if !v.is_finite() || v.abs() > 3_000_000.0 {
+        return "###".to_string();
+    }
+    let sub_digits = sec
+        .toks
+        .iter()
+        .find_map(|t| if let Tok::SubSecond(n) = t { Some((*n).min(3)) } else { None })
+        .unwrap_or(0);
     // Round to what is shown: whole seconds, or the shown fraction of a second.
-    let unit = 10f64.powi(sub_digits as i32);
-    let ticks = (v * 86_400.0 * unit).round() as i64;
-    let per_day = 86_400 * unit as i64;
+    let unit = 10i64.pow(sub_digits as u32);
+    let ticks = (v * 86_400.0 * unit as f64).round() as i64;
+    let per_day = 86_400 * unit;
     let days = ticks.div_euclid(per_day);
     let rem = ticks.rem_euclid(per_day);
-    let secs_total = rem / unit as i64;
-    let sub = rem % unit as i64;
+    let secs_total = rem / unit;
+    let sub = rem % unit;
     let (hh, mm, ss) = (secs_total / 3600, secs_total / 60 % 60, secs_total % 60);
     let (y, mo, d) = serial_to_ymd(days, date1904);
     let weekday = if date1904 { (days + 5).rem_euclid(7) } else { (days + 6).rem_euclid(7) } as usize;
     let twelve = sec.toks.iter().any(|t| matches!(t, Tok::AmPm(..)));
-    let elapsed_secs = ticks / unit as i64;
+    let elapsed_secs = ticks / unit;
 
     let mut out = String::new();
     for t in &sec.toks {
@@ -585,9 +634,9 @@ fn format_date(sec: &Section, v: f64, date1904: bool) -> String {
                     'm' => elapsed_secs / 60,
                     _ => elapsed_secs,
                 };
-                out.push_str(&format!("{total:0n$}", n = *n));
+                out.push_str(&format!("{total:0n$}", n = (*n).min(16)));
             }
-            Tok::SubSecond(n) => out.push_str(&format!(".{sub:0n$}", n = *n)),
+            Tok::SubSecond(n) => out.push_str(&format!(".{sub:0n$}", n = (*n).min(3))),
             Tok::AmPm(full, lower) => {
                 let pm = hh >= 12;
                 out.push_str(match (full, pm, lower) {
@@ -868,5 +917,48 @@ mod tests {
         let start = std::time::Instant::now();
         let out = show(&code, 1.0);
         assert!(start.elapsed().as_secs() < 2 && out.len() <= 300, "{}", out.len());
+    }
+
+    #[test]
+    fn continued_fraction_matches_brute_force_and_handles_large_denominators_fast() {
+        let brute = |x: f64, max_den: u64| {
+            let mut best = (x.round() as u64, 1u64);
+            let mut best_err = (x - best.0 as f64).abs();
+            for d in 2..=max_den.max(1) {
+                let n = (x * d as f64).round();
+                let err = (x - n / d as f64).abs();
+                if err < best_err - 1e-12 {
+                    best = (n as u64, d);
+                    best_err = err;
+                }
+            }
+            best
+        };
+        for max_den in [9u64, 99] {
+            for i in 0..=200 {
+                let x = i as f64 / 200.0 + 0.0012345;
+                let got = super::best_fraction(x, max_den);
+                let want = brute(x, max_den);
+                let got_err = (x - got.0 as f64 / got.1 as f64).abs();
+                let want_err = (x - want.0 as f64 / want.1 as f64).abs();
+                assert!(
+                    (got_err - want_err).abs() < 1e-11 && got.1 <= max_den,
+                    "x={x} max_den={max_den}: got {got:?} (err {got_err}) vs want {want:?} (err {want_err})"
+                );
+            }
+        }
+        let start = std::time::Instant::now();
+        for i in 1..2000 {
+            let _ = show("# ??????/??????", std::f64::consts::PI * i as f64 / 1000.0);
+        }
+        assert!(start.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn extreme_date_formats_and_serials_do_not_panic() {
+        let _ = show("hh:mm:ss.00000000000000000000", 0.5);
+        assert_eq!(show("yyyy-mm-dd", 1e20), "###");
+        assert_eq!(show("yyyy-mm-dd", f64::NAN), "#NUM!");
+        assert_eq!(show("yyyy-mm-dd", f64::INFINITY), "#NUM!");
     }
 }

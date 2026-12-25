@@ -36,9 +36,18 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
 
 /// The JPEG inside a RAW file, opened for decoding at any size by `platform`.
 pub fn open_source(path: &Path, platform: &Platform) -> Result<Box<dyn Source>, String> {
+    const MAX_PREVIEW_LEN: u64 = 64 << 20;
     let mut f = crate::documents::file_access::open(path).map_err(|e| e.to_string())?;
+    let file_len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let found = find_preview(&mut f).ok_or("No preview picture was found inside this camera RAW file")?;
-    let inner = (platform.open_image_part)(path, found.offset, found.len, found.orientation)?;
+    if found.offset >= file_len {
+        return Err("No preview picture was found inside this camera RAW file".to_string());
+    }
+    let len = found.len.min(file_len - found.offset).min(MAX_PREVIEW_LEN);
+    if len == 0 {
+        return Err("No preview picture was found inside this camera RAW file".to_string());
+    }
+    let inner = (platform.open_image_part)(path, found.offset, len, found.orientation)?;
     Ok(scaled_to_sensor(inner, found.sensor))
 }
 
@@ -47,10 +56,13 @@ pub fn open_source(path: &Path, platform: &Platform) -> Result<Box<dyn Source>, 
 pub fn scaled_to_sensor(inner: Box<dyn Source>, sensor: Option<(u32, u32)>) -> Box<dyn Source> {
     let shown = inner.size();
     let long = shown.width.max(shown.height).max(1) as f64;
-    match sensor.map(|(w, h)| w.max(h) as f64) {
+    match sensor.map(|(w, h)| w.max(h).min(65_535) as f64) {
         Some(photo) if photo > long => {
             let k = photo / long;
-            let size = Size { width: (shown.width as f64 * k).round() as i32, height: (shown.height as f64 * k).round() as i32 };
+            let size = Size {
+                width: (shown.width as f64 * k).round().clamp(1.0, 65_535.0) as i32,
+                height: (shown.height as f64 * k).round().clamp(1.0, 65_535.0) as i32,
+            };
             Box::new(Enlarged { inner, size })
         }
         _ => inner,
@@ -388,7 +400,7 @@ impl<R: Seek> Seek for SubReader<'_, R> {
 fn boxes<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<([u8; 4], u64, u64)> {
     let mut out = Vec::new();
     let mut at = start;
-    while at + 8 <= end && out.len() < 256 {
+    while at.checked_add(8).is_some_and(|e| e <= end) && out.len() < 256 {
         let Some(h) = read_at(r, at, 8) else { break };
         let kind: [u8; 4] = h[4..8].try_into().unwrap();
         let mut size = u32::from_be_bytes(h[0..4].try_into().unwrap()) as u64;
@@ -400,11 +412,12 @@ fn boxes<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Vec<([u8; 4], u64, 
         } else if size == 0 {
             size = end - at;
         }
-        if size < header || at + size > end {
+        let Some(next) = at.checked_add(size) else { break };
+        if size < header || next > end {
             break;
         }
-        out.push((kind, at + header, at + size));
-        at += size;
+        out.push((kind, at + header, next));
+        at = next;
     }
     out
 }
@@ -416,13 +429,13 @@ fn first_sample<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<(u64,
     let (s, e) = find(r, s, e, b"minf")?;
     let (s, e) = find(r, s, e, b"stbl")?;
     let offset = if let Some((s, _)) = find(r, s, e, b"co64") {
-        u64::from_be_bytes(read_at(r, s + 8, 8)?.try_into().ok()?)
+        u64::from_be_bytes(read_at(r, s.checked_add(8)?, 8)?.try_into().ok()?)
     } else {
         let (s, _) = find(r, s, e, b"stco")?;
-        u32::from_be_bytes(read_at(r, s + 8, 4)?.try_into().ok()?) as u64
+        u32::from_be_bytes(read_at(r, s.checked_add(8)?, 4)?.try_into().ok()?) as u64
     };
     let (s, _) = find(r, s, e, b"stsz")?;
-    let b = read_at(r, s + 4, 12)?;
+    let b = read_at(r, s.checked_add(4)?, 12)?;
     let fixed = u32::from_be_bytes(b[0..4].try_into().ok()?) as u64;
     let size = if fixed != 0 { fixed } else { u32::from_be_bytes(b[8..12].try_into().ok()?) as u64 };
     Some((offset, size))
@@ -431,12 +444,15 @@ fn first_sample<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<(u64,
 /// The largest ordinary JPEG starting in the first [`SCAN_BYTES`] of the file, found by its
 /// markers, for RAW files whose directories don't name it (it sits in maker notes).
 fn scan<R: Read + Seek>(r: &mut R) -> Option<(u64, u64, u32, u32)> {
+    const MAX_PROBES: usize = 64;
     let file_len = r.seek(SeekFrom::End(0)).ok()?;
     let limit = file_len.min(SCAN_BYTES);
     let mut best: Option<(u64, u64, u32, u32)> = None;
     let mut chunk = vec![0u8; 1 << 20];
     let mut pos = 0u64;
-    while pos < limit {
+    let mut probes = 0usize;
+    let mut scan_budget = 64u64 << 20;
+    while pos < limit && probes < MAX_PROBES && scan_budget > 0 {
         let Some(n) = r.seek(SeekFrom::Start(pos)).ok().map(|_| read_up_to(r, &mut chunk)) else { break };
         if n < 4 {
             break;
@@ -444,16 +460,20 @@ fn scan<R: Read + Seek>(r: &mut R) -> Option<(u64, u64, u32, u32)> {
         let mut i = 0;
         let mut next = pos + (n as u64).saturating_sub(3);
         while let Some(k) = memchr::memmem::find(&chunk[i..n], b"\xFF\xD8\xFF") {
+            if probes >= MAX_PROBES || scan_budget == 0 {
+                break;
+            }
             let at = pos + (i + k) as u64;
             if at >= limit {
                 break;
             }
-            if let Some(len) = jpeg_length(r, at, file_len - at) {
+            probes += 1;
+            if let Some(len) = jpeg_length(r, at, (file_len - at).min(64 << 20), &mut scan_budget) {
                 if let Some((w, h)) = jpeg_frame(r, at, len) {
                     if best.is_none_or(|b| w as u64 * h as u64 > b.2 as u64 * b.3 as u64) {
                         best = Some((at, len, w, h));
                     }
-                    next = next.max(at + len);
+                    next = next.max(at.saturating_add(len));
                 }
             }
             i += k + 3;
@@ -464,20 +484,29 @@ fn scan<R: Read + Seek>(r: &mut R) -> Option<(u64, u64, u32, u32)> {
 }
 
 /// How long the JPEG at `offset` is: its segments, then its coded data up to the end marker.
-fn jpeg_length<R: Read + Seek>(r: &mut R, offset: u64, max: u64) -> Option<u64> {
-    let end = offset + max;
-    let mut at = offset + 2;
+fn jpeg_length<R: Read + Seek>(r: &mut R, offset: u64, max: u64, budget: &mut u64) -> Option<u64> {
+    let end = offset.saturating_add(max);
+    let mut at = offset.checked_add(2)?;
+    let mut segments = 0usize;
     // Segments up to the start of scan.
     loop {
+        if segments >= 256 {
+            return None;
+        }
+        segments += 1;
         let m = read_at(r, at, 4)?;
         if m[0] != 0xFF {
             return None;
         }
         if m[1] == 0xFF {
-            at += 1;
+            at = at.checked_add(1)?;
             continue;
         }
-        at += 2 + u16::from_be_bytes([m[2], m[3]]) as u64;
+        let seg_len = u16::from_be_bytes([m[2], m[3]]) as u64;
+        if seg_len < 2 {
+            return None;
+        }
+        at = at.checked_add(2)?.checked_add(seg_len)?;
         if m[1] == 0xDA {
             break;
         }
@@ -488,9 +517,11 @@ fn jpeg_length<R: Read + Seek>(r: &mut R, offset: u64, max: u64) -> Option<u64> 
     // Coded data: 0xFF is followed by 0x00 (a stuffed byte) or a restart marker, except at
     // a marker; a progressive JPEG has more scans, each with its own header.
     let mut buf = vec![0u8; 64 * 1024];
-    while at < end {
+    while at < end && *budget > 0 {
         r.seek(SeekFrom::Start(at)).ok()?;
-        let n = read_up_to(r, &mut buf);
+        let take = (buf.len() as u64).min(end - at).min(*budget) as usize;
+        let n = read_up_to(r, &mut buf[..take]);
+        *budget = budget.saturating_sub(n as u64);
         if n < 2 {
             return None;
         }
@@ -504,7 +535,11 @@ fn jpeg_length<R: Read + Seek>(r: &mut R, offset: u64, max: u64) -> Option<u64> 
                         // Another segment (DHT, SOS of the next scan...): skip its body.
                         let seg_at = at + i as u64;
                         let l = read_at(r, seg_at + 2, 2)?;
-                        at = seg_at + 2 + u16::from_be_bytes([l[0], l[1]]) as u64;
+                        let seg_len = u16::from_be_bytes([l[0], l[1]]) as u64;
+                        if seg_len < 2 {
+                            return None;
+                        }
+                        at = seg_at.checked_add(2)?.checked_add(seg_len)?;
                         i = usize::MAX;
                         break;
                     }

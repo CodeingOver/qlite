@@ -121,7 +121,8 @@ fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
 }
 
 fn be(b: &[u8], at: usize, n: usize) -> Option<u64> {
-    Some(b.get(at..at + n)?.iter().fold(0u64, |v, &c| (v << 8) | u64::from(c)))
+    let end = at.checked_add(n)?;
+    Some(b.get(at..end)?.iter().fold(0u64, |v, &c| (v << 8) | u64::from(c)))
 }
 
 impl Db {
@@ -168,7 +169,7 @@ impl Db {
                 m
             }
         };
-        let mut out = page.get(at..at + local)?.to_vec();
+        let mut out = page.get(at..at.checked_add(local)?)?.to_vec();
         if local < len {
             let mut next = be(page, at + local, 4)? as u32;
             let mut hops = 0;
@@ -216,7 +217,7 @@ impl Db {
                 t if t >= 12 && t % 2 == 0 => (Value::Blob(((t - 12) / 2) as usize), ((t - 12) / 2) as usize),
                 t if t >= 13 => {
                     let n = ((t - 13) / 2) as usize;
-                    let end = (body + n).min(b.len());
+                    let end = body.saturating_add(n).min(b.len());
                     (Value::Text(self.text(b.get(body.min(end)..end).unwrap_or(&[]))), n)
                 }
                 _ => (Value::Null, 0),
@@ -324,7 +325,8 @@ impl Db {
         let mut left = self.pages;
         self.walk(t.root, MAX_VALUE, &mut left, &mut |rowid, payload| {
             let mut vals = payload.map(|p| self.record(&p)).unwrap_or_default();
-            if let Some(i) = t.rowid_col.filter(|_| !t.without_rowid) {
+            vals.truncate(cols);
+            if let Some(i) = t.rowid_col.filter(|&i| !t.without_rowid && i < cols) {
                 if matches!(vals.get(i), Some(Value::Null) | None) {
                     if vals.len() <= i {
                         vals.resize(i + 1, Value::Null);
@@ -332,7 +334,6 @@ impl Db {
                     vals[i] = Value::Int(rowid);
                 }
             }
-            vals.truncate(cols);
             // Only `MAX_CELL` characters are shown: keep one more, so the cut still shows.
             for v in &mut vals {
                 if let Value::Text(t) = v {

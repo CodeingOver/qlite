@@ -51,9 +51,23 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     super::link_strip::open(path, ctx, open_checked)
 }
 
+/// Reads up to [`MAX_BYTES`] from `path`, failing if the file grew past the cap.
+fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = crate::documents::file_access::open(path).map_err(|e| format!("This file can't be read: {e}"))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("This file can't be read: {e}"))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("This file is too large to preview as Markdown".to_string());
+    }
+    Ok(bytes)
+}
+
 /// The file, its picture links judged by `links`.
 fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box<dyn Document>, String> {
-    let bytes = crate::documents::file_access::read(path).map_err(|e| format!("This file can't be read: {e}"))?;
+    let bytes = read_capped(path)?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let text = String::from_utf8_lossy(bytes);
     let pal = theme::palette();
@@ -63,7 +77,7 @@ fn open_checked(path: &Path, ctx: &OpenContext, links: Arc<Check>) -> Result<Box
 
 /// Parses the file again in `pal`'s colours, when the theme changes.
 fn reparse(src: &LocalPictures, pal: &Palette) -> Option<Flowed> {
-    let bytes = crate::documents::file_access::read(&src.path).ok()?;
+    let bytes = read_capped(&src.path).ok()?;
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     Some(parse(&String::from_utf8_lossy(bytes), &src.links, pal))
 }

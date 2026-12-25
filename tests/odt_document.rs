@@ -174,3 +174,18 @@ fn not_a_package_gets_a_file_card() {
     std::fs::write(&p, b"plain text, not a zip").unwrap();
     assert_eq!(documents::open(&p, &OpenContext::default()).kind(), "file-card");
 }
+
+#[test]
+fn nested_repeated_tables_are_bounded_and_finish_quickly() {
+    let dir = TempDir::new("odt-bomb");
+    let mut inner = String::from("<text:p>x</text:p>");
+    for _ in 0..5 {
+        inner = format!(
+            r#"<table:table><table:table-row table:number-rows-repeated="64"><table:table-cell table:number-columns-repeated="64">{inner}</table:table-cell></table:table-row></table:table>"#
+        );
+    }
+    let start = std::time::Instant::now();
+    let mut doc = open(&dir, "", &inner, None);
+    let _ = view(&mut doc, 800, 600);
+    assert!(start.elapsed().as_secs() < 5, "nested repeated table took {:?}", start.elapsed());
+}

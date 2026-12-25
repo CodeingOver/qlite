@@ -176,12 +176,28 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
 
 /// Renders `src` (in page pixels at `scale` pixels per point) of a loaded page.
 fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: Rect) -> Option<Bitmap> {
+    if src.w <= 0 || src.h <= 0 {
+        return None;
+    }
+    let w = usize::try_from(src.w).ok()?;
+    let h = usize::try_from(src.h).ok()?;
+    let row = w.checked_mul(4)?;
+    let total = row.checked_mul(h)?;
+
+    struct BmpGuard<'a>(&'a dyn PdfiumLibraryBindings, pdfium_render::prelude::FPDF_BITMAP);
+    impl Drop for BmpGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.0.FPDFBitmap_Destroy(self.1) };
+        }
+    }
+
     // SAFETY: `page` is a page handle pdfium-render holds loaded for this call; the bitmap is
-    // created here, read within its stride and height, and destroyed before returning.
+    // created here, validated for positive stride >= row, read within bounds, and always destroyed.
     let bmp = unsafe { b.FPDFBitmap_Create(src.w, src.h, 0) };
     if bmp.is_null() {
         return None;
     }
+    let _guard = BmpGuard(b, bmp);
     let _ = unsafe { b.FPDFBitmap_FillRect(bmp, 0, 0, src.w, src.h, 0xFFFF_FFFF) };
     // pdfium first maps the page to 1 px per point, top-left origin; this scales and
     // shifts it so the tile's corner lands on the bitmap's.
@@ -191,17 +207,19 @@ fn render_tile(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f64, src: 
     unsafe { b.FPDF_RenderPageBitmapWithMatrix(bmp, page, &matrix, &clip, FPDF_ANNOT) };
 
     // FPDFBitmap_Create without alpha is BGRx, which is what GDI wants.
-    let stride = unsafe { b.FPDFBitmap_GetStride(bmp) } as usize;
-    let row = src.w as usize * 4;
-    let buf = unsafe { b.FPDFBitmap_GetBuffer(bmp) } as *const u8;
-    let mut bgrx = Vec::with_capacity(row * src.h as usize);
-    if !buf.is_null() {
-        for y in 0..src.h as usize {
-            bgrx.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.add(y * stride), row) });
-        }
+    let stride = usize::try_from(unsafe { b.FPDFBitmap_GetStride(bmp) }).ok()?;
+    if stride < row || h.checked_mul(stride).is_none() {
+        return None;
     }
-    unsafe { b.FPDFBitmap_Destroy(bmp) };
-    (bgrx.len() == row * src.h as usize).then_some(Bitmap { alpha: false, width: src.w, height: src.h, bgrx })
+    let buf = unsafe { b.FPDFBitmap_GetBuffer(bmp) } as *const u8;
+    if buf.is_null() {
+        return None;
+    }
+    let mut bgrx = Vec::with_capacity(total);
+    for y in 0..h {
+        bgrx.extend_from_slice(unsafe { std::slice::from_raw_parts(buf.add(y * stride), row) });
+    }
+    (bgrx.len() == total).then_some(Bitmap { alpha: false, width: src.w, height: src.h, bgrx })
 }
 
 impl PageSource for PdfPages {

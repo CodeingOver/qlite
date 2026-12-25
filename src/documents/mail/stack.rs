@@ -133,8 +133,9 @@ impl Pictures {
             return rtf::picture(&self.rtf, &self.rtf_pictures, key);
         }
         let copy = self.by_cid.get(key)?;
-        let mut v = Vec::new();
-        copy(&mut v).ok().map(|_| v)
+        const MAX_CID_BYTES: usize = 32 << 20;
+        let mut w = Bounded(Vec::new(), MAX_CID_BYTES);
+        copy(&mut w).ok().map(|_| w.0)
     }
 
     /// The first [`picture::HEAD`] bytes of a picture, enough for its size: an attached
@@ -145,6 +146,23 @@ impl Pictures {
         // The copier stops at the first write refused once the head is full.
         let _ = copy(&mut w);
         (!w.0.is_empty()).then_some(w.0)
+    }
+}
+
+/// A writer that accepts up to `self.1` bytes and refuses more with an error.
+struct Bounded(Vec<u8>, usize);
+
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(buf.len()) > self.1 {
+            return Err(std::io::Error::other("picture too large"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

@@ -301,7 +301,12 @@ impl Reader<'_> {
         let line_like = matches!(n.name.as_str(), "line" | "connector");
         let at = if line_like {
             let (Some(x1), Some(y1), Some(x2), Some(y2)) = (n.attr("x1").and_then(emu), n.attr("y1").and_then(emu), n.attr("x2").and_then(emu), n.attr("y2").and_then(emu)) else { return };
-            Emu { x: x1.min(x2), y: y1.min(y2), w: (x2 - x1).abs(), h: (y2 - y1).abs() }
+            Emu {
+                x: x1.min(x2),
+                y: y1.min(y2),
+                w: x2.saturating_sub(x1).saturating_abs(),
+                h: y2.saturating_sub(y1).saturating_abs(),
+            }
         } else {
             let Some(at) = Self::at(n) else { return };
             at

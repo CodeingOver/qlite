@@ -119,11 +119,16 @@ impl<F: Read + Seek + 'static> Reader<F> {
     }
 
     fn stream(&self, path: &str) -> Option<Vec<u8>> {
+        const MAX_STREAM: u64 = 32 << 20;
         let mut cf = self.cf.borrow_mut();
-        let mut s = cf.open_stream(path).ok()?;
-        // The length is the file's claim: don't reserve more than a sane amount up front.
+        let s = cf.open_stream(path).ok()?;
+        // The length is the file's claim: don't reserve more than a sane amount up front,
+        // and refuse streams larger than MAX_STREAM.
         let mut v = Vec::with_capacity((s.len() as usize).min(16 << 20));
-        s.read_to_end(&mut v).ok()?;
+        s.take(MAX_STREAM + 1).read_to_end(&mut v).ok()?;
+        if v.len() as u64 > MAX_STREAM {
+            return None;
+        }
         Some(v)
     }
 

@@ -184,19 +184,38 @@ fn text_of(d: Value<'_>, key: &str) -> Option<String> {
     d.get(&format!("{key}.utf-8")).and_then(Value::text).or_else(|| d.get(key).and_then(Value::text)).filter(|s| !s.trim().is_empty())
 }
 
+/// Longest display path kept per torrent file, and total stored across the file list.
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_SUMMARY_BYTES: usize = 16 << 20;
+
 /// What the parse found, before it is laid out.
 #[derive(Default)]
 struct Summary {
     files: Vec<(String, u64)>,
+    path_bytes: usize,
     count: u64,
     total: u64,
 }
 
 impl Summary {
-    fn add(&mut self, path: String, len: u64) {
+    fn wants_path(&self) -> bool {
+        self.files.len() < MAX_FILES && self.path_bytes < MAX_SUMMARY_BYTES
+    }
+
+    fn add(&mut self, mut path: String, len: u64) {
         self.count += 1;
         self.total = self.total.saturating_add(len);
-        if self.files.len() < MAX_FILES {
+        if self.wants_path() {
+            if path.len() > MAX_PATH_BYTES {
+                let mut cut = MAX_PATH_BYTES;
+                while cut > 0 && !path.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                path.truncate(cut);
+                path.push('\u{2026}');
+                path.shrink_to_fit();
+            }
+            self.path_bytes = self.path_bytes.saturating_add(path.len());
             self.files.push((path, len));
         }
     }
@@ -213,13 +232,21 @@ fn v1_files(files: Value<'_>, root: &str, s: &mut Summary) {
         if f.get("attr").and_then(Value::bytes).is_some_and(|a| a.contains(&b'p')) {
             continue;
         }
+        let len = length(f);
+        if !s.wants_path() {
+            s.add(String::new(), len);
+            continue;
+        }
         let parts = f.get("path.utf-8").filter(|p| p.items().next().is_some()).or_else(|| f.get("path"));
-        let mut path = root.to_string();
+        let mut path = root.chars().take(MAX_PATH_BYTES).collect::<String>();
         for part in parts.into_iter().flat_map(Value::items).filter_map(Value::text) {
+            if path.len() > MAX_PATH_BYTES {
+                break;
+            }
             path.push('\\');
             path.push_str(&part);
         }
-        s.add(path, length(f));
+        s.add(path, len);
     }
 }
 
@@ -228,12 +255,25 @@ fn v1_files(files: Value<'_>, root: &str, s: &mut Summary) {
 fn v2_files(tree: Value<'_>, path: &mut String, s: &mut Summary) {
     for (name, node) in tree.entries() {
         if name.is_empty() {
-            s.add(path.clone(), length(node));
+            let p = if s.wants_path() { path.clone() } else { String::new() };
+            s.add(p, length(node));
             continue;
         }
         let keep = path.len();
-        path.push('\\');
-        path.push_str(&String::from_utf8_lossy(name));
+        if s.wants_path() && path.len() <= MAX_PATH_BYTES {
+            path.push('\\');
+            let seg = String::from_utf8_lossy(name);
+            let room = MAX_PATH_BYTES.saturating_sub(path.len()).saturating_add(1);
+            if seg.len() <= room {
+                path.push_str(&seg);
+            } else {
+                let mut cut = room;
+                while cut > 0 && !seg.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                path.push_str(&seg[..cut]);
+            }
+        }
         v2_files(node, path, s);
         path.truncate(keep);
     }

@@ -42,9 +42,12 @@ fn text(f: &[u8]) -> String {
     String::from_utf8_lossy(&f[..end]).into_owned()
 }
 
-fn padded(size: u64) -> u64 {
-    size.div_ceil(BLOCK) * BLOCK
+fn padded(size: u64) -> Option<u64> {
+    size.div_ceil(BLOCK).checked_mul(BLOCK)
 }
+
+/// Cumulative data bytes skipped while walking a tar stream (bounds compressed tar bombs).
+const MAX_SKIP_BYTES: u64 = 4 << 30;
 
 pub struct Entries<R: Skip> {
     r: R,
@@ -57,22 +60,38 @@ pub struct Entries<R: Skip> {
     /// The last entry's data (with its padding), not yet passed over: [`extract`] reads it
     /// instead when the entry is the one wanted.
     data: (u64, u64),
+    skipped: u64,
 }
 
 impl<R: Skip> Entries<R> {
     pub fn new(r: R) -> Entries<R> {
-        Entries { r, end: None, long_name: None, pax_size: None, pax_mtime: None, data: (0, 0) }
+        Entries { r, end: None, long_name: None, pax_size: None, pax_mtime: None, data: (0, 0), skipped: 0 }
+    }
+
+    fn skip_checked(&mut self, n: u64) -> io::Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let next = self.skipped.saturating_add(n);
+        if next > MAX_SKIP_BYTES {
+            return Err(io::Error::other("tar skip limit"));
+        }
+        self.skipped = next;
+        self.r.skip(n)
     }
 
     /// The data of a metadata record, or `None` (and skipped) if too big.
     fn meta(&mut self, size: u64) -> io::Result<Option<Vec<u8>>> {
+        let Some(pad) = padded(size) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "tar size overflow"));
+        };
         if size > MAX_META {
-            self.r.skip(padded(size))?;
+            self.skip_checked(pad)?;
             return Ok(None);
         }
         let mut data = vec![0u8; size as usize];
         self.r.read_exact(&mut data)?;
-        self.r.skip(padded(size) - size)?;
+        self.skip_checked(pad - size)?;
         Ok(Some(data))
     }
 
@@ -106,7 +125,7 @@ impl<R: Skip> Entries<R> {
         loop {
             let (_, padded_len) = std::mem::take(&mut self.data);
             if padded_len > 0 {
-                self.r.skip(padded_len)?;
+                self.skip_checked(padded_len)?;
             }
             let mut h = [0u8; 512];
             let got = fill(&mut self.r, &mut h)?;
@@ -136,7 +155,8 @@ impl<R: Skip> Entries<R> {
                     continue;
                 }
                 b'g' | b'K' => {
-                    self.r.skip(padded(size))?;
+                    let Some(pad) = padded(size) else { return Ok(Err(End::Damaged)) };
+                    self.skip_checked(pad)?;
                     continue;
                 }
                 _ => {}
@@ -153,7 +173,8 @@ impl<R: Skip> Entries<R> {
             // Links, devices and fifos carry no data; only regular files (and old-style '7').
             let has_data = matches!(typ, b'0' | 0 | b'7');
             if has_data {
-                self.data = (size, padded(size));
+                let Some(pad) = padded(size) else { return Ok(Err(End::Damaged)) };
+                self.data = (size, pad);
             }
             if is_dir || matches!(typ, b'3' | b'4' | b'6') {
                 continue; // folders show in their files' paths, like a zip's

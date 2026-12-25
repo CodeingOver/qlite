@@ -77,11 +77,17 @@ pub struct Nv12<'a> {
 impl Nv12<'_> {
     /// Whether `data` holds both planes.
     pub fn whole(&self) -> bool {
+        let Some(even_w) = self.width.checked_next_multiple_of(2) else { return false };
+        let uv_rows = self.height.div_ceil(2);
+        let needed = self
+            .pitch
+            .checked_mul(self.rows)
+            .and_then(|y| self.pitch.checked_mul(uv_rows).and_then(|uv| y.checked_add(uv)));
         self.width >= 2
             && self.height >= 2
-            && self.pitch >= self.width
+            && self.pitch >= even_w
             && self.rows >= self.height
-            && self.data.len() >= self.pitch * self.rows + self.pitch * self.height.div_ceil(2)
+            && needed.is_some_and(|n| self.data.len() >= n)
     }
 }
 
@@ -213,13 +219,16 @@ pub fn is_transport_stream(b: &[u8]) -> bool {
     [(188usize, 0usize), (192, 4)].iter().any(|&(step, at)| b.len() >= at + step * 4 && (0..4).all(|i| b[at + i * step] == 0x47))
 }
 
+/// Largest cover art extracted from audio tags.
+const MAX_COVER_BYTES: usize = 16 << 20;
+
 fn open_audio(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let engine = open_engine(path, ctx)?;
     // Tags hold the cover; they are at the start of an MP3 or FLAC and anywhere in an M4A.
     let cover = crate::documents::file_access::open(path)
         .ok()
-        .and_then(|f| super::map_file(f.file(), &OpenContext::default()).ok())
-        .and_then(|bytes| cover_art(&bytes).map(|c| c.to_vec()));
+        .and_then(|f| super::map_file(f.file(), ctx).ok())
+        .and_then(|bytes| cover_art(&bytes).filter(|c| c.len() <= MAX_COVER_BYTES).map(|c| c.to_vec()));
     Ok(document(engine, file_name(path), false, cover, ctx.autoplay, ctx.volume, ctx.host.platform))
 }
 
@@ -925,5 +934,21 @@ mod nv12_tests {
         let data = nv12();
         let f = Nv12 { data: &data[..20], pitch: 6, rows: 3, width: 4, height: 2, hd: true, full_range: true };
         assert!(!f.whole());
+    }
+
+    #[test]
+    fn odd_width_requires_even_pitch_and_no_overflow() {
+        let tight = vec![128u8; 3 * 2 + 3];
+        let bad = Nv12 { data: &tight, pitch: 3, rows: 2, width: 3, height: 2, hd: true, full_range: true };
+        assert!(!bad.whole(), "odd pitch would read past UV row");
+
+        let padded = vec![128u8; 4 * 2 + 4];
+        let ok = Nv12 { data: &padded, pitch: 4, rows: 2, width: 3, height: 2, hd: true, full_range: true };
+        assert!(ok.whole());
+        let mut out = vec![0u8; 3 * 2 * 4];
+        assert_eq!(nv12_upright(&ok, 0, &mut out), (3, 2));
+
+        let overflow = Nv12 { data: &padded, pitch: usize::MAX, rows: 2, width: 2, height: 2, hd: false, full_range: false };
+        assert!(!overflow.whole());
     }
 }

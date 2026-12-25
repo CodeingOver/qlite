@@ -145,8 +145,19 @@ pub fn parse(bytes: &[u8]) -> Option<Msi> {
             };
             for row in 0..rows.min(100_000) {
                 if let (Some(k), Some(v)) = (at(0, row), at(1, row)) {
-                    if WANTED.contains(&k) {
-                        out.properties.push((k.to_string(), v.to_string()));
+                    if WANTED.contains(&k) && !out.properties.iter().any(|(ek, _)| ek == k) {
+                        let mut val = v.to_string();
+                        if val.len() > 4096 {
+                            let mut cut = 4096;
+                            while cut > 0 && !val.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            val.truncate(cut);
+                        }
+                        out.properties.push((k.to_string(), val));
+                        if out.properties.len() == WANTED.len() {
+                            break;
+                        }
                     }
                 }
             }
@@ -166,10 +177,15 @@ pub fn parse(bytes: &[u8]) -> Option<Msi> {
 /// The summary information property set: the strings the card uses.
 fn summary(b: &[u8], out: &mut Msi) {
     let Some(section) = u32_at(b, 44).map(|o| o as usize) else { return };
-    let count = u32_at(b, section + 4).unwrap_or(0) as usize;
+    let count = u32_at(b, section.saturating_add(4)).unwrap_or(0) as usize;
     for i in 0..count.min(64) {
-        let (Some(id), Some(off)) = (u32_at(b, section + 8 + 8 * i), u32_at(b, section + 12 + 8 * i)) else { break };
-        let p = section + off as usize;
+        let (Some(id), Some(off)) = (
+            u32_at(b, section.saturating_add(8 + 8 * i)),
+            u32_at(b, section.saturating_add(12 + 8 * i)),
+        ) else {
+            break;
+        };
+        let Some(p) = section.checked_add(off as usize) else { continue };
         if u32_at(b, p) != Some(30) {
             continue; // only VT_LPSTR
         }

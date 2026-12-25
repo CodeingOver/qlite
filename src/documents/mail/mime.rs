@@ -240,7 +240,10 @@ impl Walk<'_> {
             Encoding::Base64 => ent.body.len() as u64 * 57 / 78,
             _ => ent.body.len() as u64,
         };
-        let content = if matches!(super::nested_ext(&name).as_str(), "eml" | "msg") && self.depth < MAX_DEPTH {
+        let content = if matches!(super::nested_ext(&name).as_str(), "eml" | "msg")
+            && self.depth < MAX_DEPTH
+            && ent.body.len() <= MAX_BODY_BYTES * 2
+        {
             let bytes = decode_body(self.bytes(&ent.body), encoding);
             match super::nested_from_bytes(&name, bytes, self.depth + 1) {
                 Some(m) => Content::Message(Box::new(m)),
@@ -518,16 +521,26 @@ pub fn decode_words(s: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // Transfer encodings.
 
+/// Largest single MIME body decoded into memory.
+const MAX_BODY_BYTES: usize = 32 << 20;
+
 fn decode_body(data: &[u8], e: Encoding) -> Vec<u8> {
     match e {
         Encoding::Base64 => {
             let mut b = Base64::default();
-            let mut v = Vec::with_capacity(data.len() * 3 / 4);
-            b.feed(data, &mut v);
+            let capped = &data[..data.len().min(MAX_BODY_BYTES / 3 * 4 + 1024)];
+            let mut v = Vec::with_capacity((capped.len() / 4 * 3).min(MAX_BODY_BYTES));
+            b.feed(capped, &mut v);
+            v.truncate(MAX_BODY_BYTES);
             v
         }
-        Encoding::QuotedPrintable => quoted_printable(data),
-        Encoding::Identity => data.to_vec(),
+        Encoding::QuotedPrintable => {
+            let capped = &data[..data.len().min(MAX_BODY_BYTES.saturating_mul(3))];
+            let mut v = quoted_printable(capped);
+            v.truncate(MAX_BODY_BYTES);
+            v
+        }
+        Encoding::Identity => data[..data.len().min(MAX_BODY_BYTES)].to_vec(),
     }
 }
 
@@ -542,14 +555,16 @@ pub fn parse_date(s: &str) -> Option<CivilTime> {
     };
     // Drop comments like "(CET)".
     let s: String = {
-        let mut depth = 0;
+        let mut depth = 0usize;
         s.chars()
             .filter(|&c| {
                 match c {
-                    '(' => depth += 1,
+                    '(' => depth = depth.saturating_add(1),
                     ')' => {
-                        depth -= 1;
-                        return false;
+                        if depth > 0 {
+                            depth -= 1;
+                            return false;
+                        }
                     }
                     _ => {}
                 }
@@ -559,26 +574,38 @@ pub fn parse_date(s: &str) -> Option<CivilTime> {
     };
     let mut it = s.split_whitespace();
     let day: i64 = it.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let mon = it.next()?.to_ascii_lowercase();
     const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     let month = MONTHS.iter().position(|m| mon.starts_with(m))? as i64 + 1;
     let mut year: i64 = it.next()?.parse().ok()?;
-    if year < 50 {
+    if (0..50).contains(&year) {
         year += 2000;
-    } else if year < 1000 {
+    } else if (50..1000).contains(&year) {
         year += 1900;
+    }
+    if !(1..=9999).contains(&year) {
+        return None;
     }
     let time = it.next()?;
     let mut t = time.split(':').map(|p| p.parse::<i64>());
     let hour = t.next()?.ok()?;
     let minute = t.next()?.ok()?;
     let second = t.next().and_then(|r| r.ok()).unwrap_or(0);
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
     let zone = it.next().unwrap_or("+0000");
     let offset_min = match zone.as_bytes().first() {
         Some(b'+') | Some(b'-') if zone.len() >= 5 => {
             let sign = if zone.starts_with('-') { -1 } else { 1 };
             let h: i64 = zone.get(1..3)?.parse().ok()?;
             let m: i64 = zone.get(3..5)?.parse().ok()?;
+            if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+                return None;
+            }
             sign * (h * 60 + m)
         }
         _ => match zone.to_ascii_uppercase().as_str() {
@@ -634,6 +661,9 @@ mod tests {
         assert_eq!((d.year, d.month, d.day, d.hour, d.minute), (2025, 3, 4, 8, 15));
         let d = parse_date("1 Jan 2024 00:30 -0230 (NST)").unwrap();
         assert_eq!((d.year, d.month, d.day, d.hour, d.minute), (2024, 1, 1, 3, 0));
+        assert!(parse_date("1 Jan 999999999999999 00:00:00 +0000").is_none());
+        assert!(parse_date("99 Jan 2025 00:00:00 +0000").is_none());
+        assert!(parse_date("1 Jan 2025 99:00:00 +0000").is_none());
     }
 
     #[test]

@@ -58,15 +58,19 @@ impl PictureSource for HexPictures {
     }
 }
 
+/// Largest embedded RTF picture decoded from hex.
+const MAX_PICTURE_BYTES: usize = 16 << 20;
+
 /// Picture `key` ("pic:N") of `src`, whose pictures' hex text sits at `pictures`.
 pub fn picture(src: &[u8], pictures: &[Range<usize>], key: &str) -> Option<Vec<u8>> {
     let i: usize = key.strip_prefix("pic:")?.parse().ok()?;
-    Some(unhex(src.get(pictures.get(i)?.clone())?))
+    unhex(src.get(pictures.get(i)?.clone())?)
 }
 
-/// Hex digits to bytes, skipping anything else (line breaks).
-fn unhex(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() / 2);
+/// Hex digits to bytes, skipping anything else (line breaks). Returns `None` if the decoded
+/// picture exceeds [`MAX_PICTURE_BYTES`].
+fn unhex(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((s.len() / 2).min(MAX_PICTURE_BYTES));
     let mut hi: Option<u8> = None;
     for &c in s {
         let v = match c {
@@ -76,11 +80,16 @@ fn unhex(s: &[u8]) -> Vec<u8> {
             _ => continue,
         };
         match hi.take() {
-            Some(h) => out.push(h << 4 | v),
+            Some(h) => {
+                if out.len() >= MAX_PICTURE_BYTES {
+                    return None;
+                }
+                out.push(h << 4 | v);
+            }
             None => hi = Some(v),
         }
     }
-    out
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -399,8 +408,8 @@ impl Builder {
         let para = Para {
             inlines: std::mem::take(&mut self.inlines),
             align: p.align,
-            indent: (p.left + p.first.max(0)).max(0),
-            hanging: (-p.first).max(0).min(p.left.max(0)),
+            indent: p.left.saturating_add(p.first.max(0)).max(0),
+            hanging: p.first.saturating_neg().max(0).min(p.left.max(0)),
             before: p.before,
             after: p.after,
             label: self.label.take(),
@@ -435,7 +444,7 @@ impl Builder {
         if self.rows.is_empty() {
             let mut prev = 0;
             self.grid = self.cellx.iter().map(|&x| {
-                let w = (x - prev).max(1);
+                let w = x.saturating_sub(prev).max(1);
                 prev = x;
                 w
             }).collect();
@@ -463,6 +472,9 @@ pub fn parse(src: &[u8]) -> Parsed {
 
 /// [`parse`], or with `show_all` up to [`budget::ALL_CHARS`] characters.
 pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
+    const MAX_STACK: usize = 512;
+    const MAX_TABLE_ENTRIES: usize = 4096;
+    const MAX_CELLX: usize = 256;
     let mut b = Builder {
         blocks: Vec::new(),
         pictures: Vec::new(),
@@ -484,6 +496,7 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
         budget: Budget::for_all(show_all),
     };
     let mut stack: Vec<Group> = Vec::new();
+    let mut overflow_depth = 0usize;
     let mut g = Group::default();
     let mut skip_chars = 0;
     let mut high: Option<u32> = None;
@@ -501,21 +514,32 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
         let first = std::mem::replace(&mut group_start, false);
         match tok {
             Tok::Open => {
-                stack.push(g);
+                if stack.len() < MAX_STACK {
+                    stack.push(g);
+                } else {
+                    overflow_depth += 1;
+                }
                 group_start = true;
             }
             Tok::Close => {
+                if overflow_depth > 0 {
+                    overflow_depth -= 1;
+                    skip_chars = 0;
+                    continue;
+                }
                 if g.dest == Dest::FontTable {
                     if let Some((n, name, cs, _)) = font_entry.take() {
-                        let name = name.trim().trim_end_matches(';').to_string();
-                        let symbol = cs == 2 || name.eq_ignore_ascii_case("symbol");
-                        let font = Font { family: family_for(&name), codepage: charset_codepage(cs), symbol };
-                        b.fonts.push((n, font));
+                        if b.fonts.len() < MAX_TABLE_ENTRIES {
+                            let name = name.trim().trim_end_matches(';').to_string();
+                            let symbol = cs == 2 || name.eq_ignore_ascii_case("symbol");
+                            let font = Font { family: family_for(&name), codepage: charset_codepage(cs), symbol };
+                            b.fonts.push((n, font));
+                        }
                     }
                 }
                 if g.dest == Dest::Picture && stack.len() == pict_depth {
                     if let Some(p) = pict.take() {
-                        let scale = |v: i32, s: i32| if s > 0 { v * s / 100 } else { v };
+                        let scale = |v: i32, s: i32| if s > 0 { v.saturating_mul(s) / 100 } else { v };
                         let (gw, gh) = (scale(p.goal_w, p.scale_x), scale(p.goal_h, p.scale_y));
                         // Goal sizes are in twips; without them, picture pixels.
                         let (w, h) = if gw > 0 && gh > 0 { (gw / 15, gh / 15) } else { (p.w, p.h) };
@@ -536,7 +560,8 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                     b.end_run();
                     let mut text = String::new();
                     let mut style = None;
-                    for i in b.inlines.drain(b.label_from..) {
+                    let from = b.label_from.min(b.inlines.len());
+                    for i in b.inlines.drain(from..) {
                         if let Inline::Text(t, s) = i {
                             style.get_or_insert(s);
                             text.push_str(&t);
@@ -635,7 +660,7 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                                 "picscaley" => pc.scale_y = v,
                                 "bin" => {
                                     // Raw binary data: step over it, it can't be shown lazily.
-                                    lex.i = (lex.i + v.max(0) as usize).min(src.len());
+                                    lex.i = lex.i.saturating_add(v.max(0) as usize).min(src.len());
                                     pc.supported = false;
                                 }
                                 _ => {}
@@ -645,15 +670,17 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                     }
                     Dest::Text | Dest::ListText => {}
                 }
-                if g.dest == Dest::ListText && matches!(w, "pard" | "par" | "tab" | "cell" | "row") {
-                    continue; // the label's own \pard and \tab don't touch the paragraph
+                if g.dest == Dest::ListText
+                    && matches!(w, "pard" | "par" | "sect" | "page" | "tab" | "cell" | "nestcell" | "row" | "nestrow")
+                {
+                    continue; // the label's own breaks/tabs don't flush the paragraph
                 }
                 match w {
                     "ansicpg" => b.codepage = p.unwrap_or(1252).max(0) as u32,
                     "uc" => g.uc = p.unwrap_or(1).max(0),
                     "u" => {
                         let v = p.unwrap_or(0);
-                        let v = if v < 0 { v + 65536 } else { v } as u32;
+                        let v = if v < 0 { v.saturating_add(65536) } else { v }.max(0) as u32;
                         if let Some(c) = utf16_unit(&mut high, v) {
                             b.push_char(&g, c);
                         }
@@ -681,7 +708,11 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                     "sa" => b.para.after = p.unwrap_or(0).max(0),
                     "intbl" => b.para.in_table = true,
                     "trowd" => b.cellx.clear(),
-                    "cellx" => b.cellx.push(p.unwrap_or(0)),
+                    "cellx" => {
+                        if b.cellx.len() < MAX_CELLX {
+                            b.cellx.push(p.unwrap_or(0));
+                        }
+                    }
                     "cell" | "nestcell" => b.end_cell(&g),
                     "row" | "nestrow" => b.end_row(),
                     "par" | "sect" | "page" => b.end_para(&g),
@@ -711,7 +742,7 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                         b'~' => b.push_char(&g, '\u{A0}'),
                         b'_' => b.push_char(&g, '\u{2011}'),
                         // A backslash before a line break is a paragraph break, as TextEdit writes them.
-                        b'\n' | b'\r' => b.end_para(&g),
+                        b'\n' | b'\r' if g.dest != Dest::ListText => b.end_para(&g),
                         b'{' | b'}' | b'\\' => b.push_char(&g, c as char),
                         _ => {}
                     }
@@ -732,7 +763,9 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                     }
                     Dest::FontTable => {
                         if let Some(e) = font_entry.as_mut() {
-                            e.1.push_str(&String::from_utf8_lossy(t));
+                            if e.1.len() < 256 {
+                                e.1.push_str(&String::from_utf8_lossy(t));
+                            }
                         }
                     }
                     Dest::ColorTable => {
@@ -740,7 +773,9 @@ pub fn parse_with(src: &[u8], show_all: bool) -> Parsed {
                         for &c in t {
                             if c == b';' {
                                 let (r, gr, bl, set) = color;
-                                b.colors.push(set.then_some(Color { r, g: gr, b: bl }));
+                                if b.colors.len() < MAX_TABLE_ENTRIES {
+                                    b.colors.push(set.then_some(Color { r, g: gr, b: bl }));
+                                }
                                 color = (0, 0, 0, false);
                             }
                         }
