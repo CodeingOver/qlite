@@ -40,6 +40,7 @@ const SYS_GLYPH: i32 = 10;
 pub const SYS_BUTTON_W: i32 = 46;
 const PINNED: &str = "\u{E840}";
 const OPEN: &str = "\u{E8A7}";
+const EDIT: &str = "\u{E70F}";
 const FIT_PAGE: &str = "\u{E9A6}";
 const FILL_WIDTH: &str = "\u{E740}";
 
@@ -49,6 +50,7 @@ const CROSS: Color = Color::hex(0xE5484D);
 const HINT: [Color; 3] = [Color::hex(0x6A6A6A), Color::hex(0x202020), Color::hex(0xE8E8E8)];
 
 pub const OPEN_HINT: &str = "Open in its default app";
+pub const EDIT_HINT: &str = "Edit in Notepad (E)";
 pub const PIN_HINT: &str = "Keep this preview open (P)";
 pub const UNPIN_HINT: &str = "Unpin (P)";
 pub const FILL_HINT: &str = "Fill: as wide as the window. Click for Fit (F)";
@@ -91,6 +93,7 @@ pub fn system_button_span(i: u8, width: i32, reserve: i32) -> (i32, i32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Shield,
+    Edit,
     Open,
     View,
     Pin,
@@ -107,6 +110,7 @@ pub struct Content<'a> {
     pub pinned: Option<bool>,
     pub protection: Option<&'a Protection>,
     pub open: bool,
+    pub edit: bool,
     pub hover: Option<Button>,
 }
 
@@ -134,6 +138,7 @@ impl TitleBar {
             (Button::Pin, c.pinned.is_some()),
             (Button::View, c.view.is_some()),
             (Button::Open, c.open),
+            (Button::Edit, c.edit),
             (Button::Shield, c.protection.is_some()),
         ];
         let bw = ui.px(BUTTON_W);
@@ -192,6 +197,7 @@ impl TitleBar {
             Button::Pin if c.pinned == Some(true) => glyph(f, PINNED, accent),
             Button::Pin => glyph(f, PIN, s.text),
             Button::Open => glyph(f, OPEN, s.text),
+            Button::Edit => glyph(f, EDIT, s.text),
             Button::View => glyph(f, if c.view == Some(ViewMode::Fit) { FIT_PAGE } else { FILL_WIDTH }, s.text),
             Button::Shield => {
                 let Some(p) = c.protection else { return };
@@ -295,6 +301,7 @@ fn hint(b: Button, c: &Content) -> Option<String> {
         Button::Pin if c.pinned == Some(true) => UNPIN_HINT.to_string(),
         Button::Pin => PIN_HINT.to_string(),
         Button::Open => OPEN_HINT.to_string(),
+        Button::Edit => EDIT_HINT.to_string(),
         Button::View if c.view == Some(ViewMode::Fit) => FIT_HINT.to_string(),
         Button::View => FILL_HINT.to_string(),
         Button::Shield => c.protection?.hint(),
@@ -381,7 +388,7 @@ mod tests {
     }
 
     fn content<'a>(p: &'a Protection) -> Content<'a> {
-        Content { title: "report.pdf", page: Some((2, 12)), view: Some(ViewMode::Fill), pinned: Some(false), protection: Some(p), open: true, hover: None }
+        Content { title: "report.pdf", page: Some((2, 12)), view: Some(ViewMode::Fill), pinned: Some(false), protection: Some(p), open: true, edit: false, hover: None }
     }
 
     #[test]
@@ -402,6 +409,22 @@ mod tests {
     }
 
     #[test]
+    fn edit_button_sits_beside_open_with_hint() {
+        let p = Protection::Contained;
+        let mut f = frame();
+        let vp = Viewport::new(800, 600);
+        let c = Content { title: "notes.txt", page: None, view: None, pinned: Some(false), protection: Some(&p), open: true, edit: true, hover: Some(Button::Edit) };
+        let bar = TitleBar::draw(&mut f, &vp, 0, caption(true), &c, &FixedMeasure);
+        let right = 800 - 138;
+        assert_eq!(bar.hit(right - 1, -16), Some(Button::Pin));
+        assert_eq!(bar.hit(right - 41, -16), Some(Button::Open));
+        assert_eq!(bar.hit(right - 81, -16), Some(Button::Edit));
+        assert_eq!(bar.hit(right - 121, -16), Some(Button::Shield));
+        assert!(f.texts().iter().any(|t| *t == EDIT));
+        assert!(f.texts().iter().any(|t| *t == EDIT_HINT));
+    }
+
+    #[test]
     fn a_narrow_window_drops_buttons_but_stays_draggable() {
         let p = Protection::Contained;
         let mut f = frame();
@@ -415,7 +438,7 @@ mod tests {
     fn hidden_buttons_take_no_room() {
         let mut f = frame();
         let vp = Viewport::new(800, 600);
-        let c = Content { title: "a.txt", page: None, view: None, pinned: Some(true), protection: None, open: false, hover: Some(Button::Pin) };
+        let c = Content { title: "a.txt", page: None, view: None, pinned: Some(true), protection: None, open: false, edit: false, hover: Some(Button::Pin) };
         let bar = TitleBar::draw(&mut f, &vp, 0, caption(true), &c, &FixedMeasure);
         assert_eq!(bar.hit(800 - 138 - 41, -16), None);
         assert!(f.texts().iter().any(|t| *t == UNPIN_HINT), "the hint shows while hovered");

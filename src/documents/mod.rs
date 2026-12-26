@@ -138,6 +138,11 @@ pub trait Document {
     /// Short stable name of the format ("sheet", "pdf", "file-card"...), for tracing and tests.
     fn kind(&self) -> &'static str;
 
+    /// True if this document represents a text file directly on disk suitable for "Edit in Notepad".
+    fn edit_offered(&self) -> bool {
+        crate::open_file::editable_kind(self.kind())
+    }
+
     /// What is visible in `vp`. Called on every paint, so it should only lay out and decode
     /// what falls inside the viewport (caching is the document's business, hence `&mut`).
     /// `vp` may be scrolled past the end; the window clamps it with the returned extent.

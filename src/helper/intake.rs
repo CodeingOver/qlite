@@ -46,6 +46,8 @@ pub enum Request {
     /// Open the file a Preview shows in its default app. Whether that Viewer was handed it is
     /// the Helper's check.
     OpenFile(crate::open_file::OpenRequest),
+    /// Open the text file a Preview shows in Notepad. Checked the same way as [`Request::OpenFile`].
+    EditInNotepad(crate::open_file::OpenRequest),
     /// Put text on the clipboard for a Viewer that may not (Copy text in an AppContainer).
     CopyText(String),
     /// Start a photo decoder. Which process the handles may come from is the broker's check.
@@ -77,6 +79,7 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             LOOK_UP_HASH => virustotal_url(data?).map(Request::LookUp),
             COPY_OUT => parse_copy_out(data?).map(Request::CopyOut),
             crate::open_file::OPEN_FILE => crate::open_file::parse(data?).map(Request::OpenFile),
+            crate::open_file::EDIT_IN_NOTEPAD => crate::open_file::parse(data?).map(Request::EditInNotepad),
             COPY_TEXT => data.filter(|t| !t.is_empty() && t.len() <= crate::documents::select::COPY_CAP).map(|t| Request::CopyText(t.to_string())),
             _ => None,
         },

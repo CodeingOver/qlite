@@ -471,8 +471,15 @@ struct DirStat {
 }
 
 #[derive(Default)]
+struct ScanState {
+    /// Running sum of completed top-level folders so `summary()` never iterates `stats`.
+    top: DirStat,
+    stats: HashMap<String, DirStat>,
+}
+
+#[derive(Default)]
 struct FolderScan {
-    stats: Mutex<HashMap<String, DirStat>>,
+    state: Mutex<ScanState>,
     /// Relative paths of subfolders that are symlinks/junctions (never traversed).
     links: Arc<Mutex<std::collections::HashSet<String>>>,
     done: AtomicBool,
@@ -1201,7 +1208,8 @@ impl Listing {
             return;
         }
         tree.applied_version = version;
-        let stats = tree.scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let state = tree.scan.state.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = &state.stats;
         let links = tree.scan.links.lock().unwrap_or_else(|p| p.into_inner());
         for row in &mut self.rows {
             if !row.is_dir {
@@ -1247,7 +1255,8 @@ impl Listing {
                 .then_with(|| a.entry.name.to_lowercase().cmp(&b.entry.name.to_lowercase()))
                 .then_with(|| a.entry.name.cmp(&b.entry.name))
         });
-        let stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let state = scan.state.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = &state.stats;
         let mut links = scan.links.lock().unwrap_or_else(|p| p.into_inner());
         let mut inserted = Vec::with_capacity(children.len());
         for child in children {
@@ -1282,7 +1291,7 @@ impl Listing {
             });
         }
         drop(links);
-        drop(stats);
+        drop(state);
         self.rows[at].loaded = true;
         if inserted.is_empty() {
             self.rows[at].no_arrow = true;
@@ -1369,15 +1378,11 @@ impl Listing {
         let mut scanning = false;
         if let Some(tree) = &self.folder {
             scanning = !tree.scan.done.load(Relaxed);
-            let stats = tree.scan.stats.lock().unwrap_or_else(|p| p.into_inner());
-            for (rel, st) in stats.iter() {
-                if !rel.contains('/') {
-                    files = files.saturating_add(st.files);
-                    dirs = dirs.saturating_add(st.dirs);
-                    bytes = bytes.saturating_add(st.bytes);
-                    truncated |= st.truncated;
-                }
-            }
+            let top = tree.scan.state.lock().unwrap_or_else(|p| p.into_inner()).top;
+            files = files.saturating_add(top.files);
+            dirs = dirs.saturating_add(top.dirs);
+            bytes = bytes.saturating_add(top.bytes);
+            truncated |= top.truncated;
         }
         let plus = if (counting && more > 0) || uncounted || truncated || scanning { "+" } else { "" };
         let count = |n: usize, one: &str, many: &str| format!("{n}{plus} {}", if n == 1 { one } else { many });
@@ -1443,9 +1448,13 @@ fn scan_folder(top_dirs: &[String], list_sub: &ListSub, scan: &FolderScan, news:
         if scan.stop.load(Relaxed) {
             return;
         }
-        let mut stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
-        stats.insert(rel.clone(), stat);
-        drop(stats);
+        let mut state = scan.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.top.files = state.top.files.saturating_add(stat.files);
+        state.top.dirs = state.top.dirs.saturating_add(stat.dirs);
+        state.top.bytes = state.top.bytes.saturating_add(stat.bytes);
+        state.top.truncated |= stat.truncated;
+        state.stats.insert(rel.clone(), stat);
+        drop(state);
         scan.version.fetch_add(1, Relaxed);
         news.tell();
     }
@@ -1491,12 +1500,12 @@ fn walk_dir(rel: &str, depth: usize, list_sub: &ListSub, scan: &FolderScan, budg
             stat.dirs = stat.dirs.saturating_add(sub.dirs);
             stat.truncated |= sub.truncated;
             if depth <= 8 && !scan.stop.load(Relaxed) {
-                let mut stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
-                if stats.len() < MAX_STAT_DIRS {
-                    stats.insert(child_rel, sub);
+                let mut state = scan.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.stats.len() < MAX_STAT_DIRS {
+                    state.stats.insert(child_rel, sub);
                     scan.version.fetch_add(1, Relaxed);
                 }
-                drop(stats);
+                drop(state);
                 news.tell();
             }
         } else {
@@ -1534,6 +1543,11 @@ impl Document for Listing {
             Some(i) => i.doc.kind(),
             None => self.kind,
         }
+    }
+
+    // Even when previewing an extracted text file from an archive, `shown.path()` is the archive.
+    fn edit_offered(&self) -> bool {
+        false
     }
 
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {

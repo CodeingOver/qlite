@@ -421,8 +421,12 @@ fn log_open(swap: bool, shown: &ShownFile, opening: Instant, failed: bool) {
 unsafe fn set_title(hwnd: HWND) {
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
-            let (name, open) = (v.shown.title().to_string(), !v.bench && super::open_file::offered(v.shown.path()));
-            v.shown.preview_mut().set_title(&name, open);
+            let path = v.shown.path();
+            let offered = !v.bench && super::open_file::offered(path);
+            let edit = offered && v.shown.preview().document().edit_offered();
+            let name = v.shown.title().to_string();
+            v.shown.preview_mut().set_title(&name, offered);
+            v.shown.preview_mut().set_edit(edit);
         }
     });
     let Some(title) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.window_title())) else { return };
@@ -573,6 +577,23 @@ fn save_volume_change() {
 fn open_in_app(hwnd: HWND) {
     let Some((path, pinned)) = STATE.with(|s| s.borrow().as_ref().map(|v| (v.shown.path().to_path_buf(), v.shown.pinned()))) else { return };
     if super::open_file::ask(hwnd, &path) && !pinned {
+        unsafe { dismiss(hwnd) };
+    }
+}
+
+/// The title bar's Edit in Notepad (or E): opens text files in Notepad via the Helper.
+/// Dismisses only an unpinned topmost Preview so Notepad isn't hidden behind it.
+fn edit_in_notepad(hwnd: HWND) {
+    let Some((path, pinned, on_top)) = STATE.with(|s| {
+        s.borrow().as_ref().and_then(|v| {
+            (!v.bench && v.shown.preview().document().edit_offered()).then(|| {
+                (v.shown.path().to_path_buf(), v.shown.pinned(), v.settings.always_on_top)
+            })
+        })
+    }) else {
+        return;
+    };
+    if super::open_file::ask_edit(hwnd, &path) && !pinned && on_top {
         unsafe { dismiss(hwnd) };
     }
 }
@@ -1271,6 +1292,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                     Some(Action::Copy) => copy(hwnd),
                     Some(Action::Pin) => toggle_pin(hwnd),
+                    Some(Action::EditInNotepad) => edit_in_notepad(hwnd),
                     Some(Action::ToggleView) => toggle_view(hwnd),
                     Some(Action::ToggleThumbnails) => toggle_thumbnails(hwnd),
                     Some(Action::Reload) => reload(hwnd),
@@ -1316,6 +1338,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 // Open, in the title bar.
                 if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().over_open(x, y))) {
                     open_in_app(hwnd);
+                    return LRESULT(0);
+                }
+                // Edit in Notepad, in the title bar (same as E).
+                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().over_edit(x, y))) {
+                    edit_in_notepad(hwnd);
                     return LRESULT(0);
                 }
                 // Keep getting the mouse while the button is down, so a drag can leave the window.

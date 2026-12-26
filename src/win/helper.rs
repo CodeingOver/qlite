@@ -494,6 +494,8 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             Some(Request::CopyText(text)) => super::viewer::clipboard(hwnd, &text),
             // The title bar's Open: only the file this Helper handed that Preview.
             Some(Request::OpenFile(req)) => super::open_file::requested(req),
+            // The title bar's Edit in Notepad: checked the same way as Open.
+            Some(Request::EditInNotepad(req)) => super::open_file::requested_edit(req),
             Some(Request::SpawnDecoder(_) | Request::SpawnPlayer(_) | Request::File(_)) | None => false,
         };
         return LRESULT(handled as isize);

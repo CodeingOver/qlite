@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use qlite::open_file::{self, OpenRequest, OPEN_FILE};
+use qlite::open_file::{self, OpenRequest, EDIT_IN_NOTEPAD, OPEN_FILE};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -26,6 +26,15 @@ pub fn offered(path: &Path) -> bool {
 /// The Viewer: asks the Helper to open `path`, which this window shows. True if it was taken
 /// (or, with no Helper and no sandbox, opened here).
 pub fn ask(hwnd: HWND, path: &Path) -> bool {
+    ask_tag(hwnd, path, OPEN_FILE, spawn_open)
+}
+
+/// The Viewer: asks the Helper to open text file `path` in Notepad.
+pub fn ask_edit(hwnd: HWND, path: &Path) -> bool {
+    ask_tag(hwnd, path, EDIT_IN_NOTEPAD, spawn_edit)
+}
+
+fn ask_tag(hwnd: HWND, path: &Path, tag: usize, direct: fn(std::path::PathBuf) -> bool) -> bool {
     if !offered(path) {
         return false;
     }
@@ -37,7 +46,7 @@ pub fn ask(hwnd: HWND, path: &Path) -> bool {
             let _ = AllowSetForegroundWindow(pid);
         }
         let data = open_file::request(hwnd.0 as isize, path);
-        if super::instance::send(helper, OPEN_FILE, Some(Path::new(&data))) {
+        if super::instance::send(helper, tag, Some(Path::new(&data))) {
             return true;
         }
     }
@@ -45,8 +54,7 @@ pub fn ask(hwnd: HWND, path: &Path) -> bool {
     if super::sandbox::active() || super::container::active() {
         return false;
     }
-    let path = path.to_path_buf();
-    spawn_open(path)
+    direct(path.to_path_buf())
 }
 
 /// The Helper got [`OPEN_FILE`] (spelling checked): opens the file if `req.hwnd` is a Preview
@@ -58,6 +66,46 @@ pub fn requested(req: OpenRequest) -> bool {
         return false;
     }
     spawn_open(req.path)
+}
+
+/// The Helper got [`EDIT_IN_NOTEPAD`] (spelling checked): opens `req.path` in Notepad if
+/// `req.hwnd` is a Preview of ours that it handed `req.path`.
+pub fn requested_edit(req: OpenRequest) -> bool {
+    let Some(pid) = super::copy_out::our_preview(HWND(req.hwnd as *mut _)) else { return false };
+    if !super::copy_out::shows(pid, &req.path) {
+        return false;
+    }
+    spawn_edit(req.path)
+}
+
+/// Opens `path` in `System32\notepad.exe` on a background thread after refusing directories
+/// and dangerous extensions.
+fn spawn_edit(path: std::path::PathBuf) -> bool {
+    if !open_file::offered(&path) {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("edit-notepad".into())
+        .stack_size(256 << 10)
+        .spawn(move || unsafe {
+            let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let attrs = GetFileAttributesW(PCWSTR(file.as_ptr()));
+            if attrs == INVALID_FILE_ATTRIBUTES || attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                return;
+            }
+            if let Some(raw_ext) = path.extension().and_then(|e| e.to_str()) {
+                let clean = raw_ext.trim_end_matches(['.', ' ']);
+                if clean.is_empty() {
+                    return;
+                }
+                let ext: Vec<u16> = format!(".{clean}").encode_utf16().chain(Some(0)).collect();
+                if AssocIsDangerous(PCWSTR(ext.as_ptr())).as_bool() {
+                    return;
+                }
+            }
+            super::tray::open_in_notepad(&path);
+        })
+        .is_ok()
 }
 
 /// Opens `path` with its type's default app, on a thread of its own (starting an app can be

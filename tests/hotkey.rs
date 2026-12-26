@@ -144,6 +144,7 @@ fn the_preview_keys_do_what_they_did() {
     assert_eq!(press(vk::SPACE, shift), Some(Action::PreviewKey), "Space with Shift or Ctrl still closes");
     assert_eq!(press(vk::ESCAPE, NONE), Some(Action::Close));
     assert_eq!(press(vk::P, NONE), Some(Action::Pin));
+    assert_eq!(press(vk::E, NONE), Some(Action::EditInNotepad));
     assert_eq!(press(vk::F, NONE), Some(Action::ToggleView));
     assert_eq!(press(vk::F5, NONE), Some(Action::Reload));
     assert_eq!(press(vk::A, ctrl), Some(Action::SelectAll));
@@ -163,6 +164,8 @@ fn letter_keys_fire_only_with_their_own_modifiers() {
     let shift = Modifiers { shift: true, ..NONE };
     let ctrl_shift = Modifiers { ctrl: true, shift: true, ..NONE };
     assert_eq!(press(vk::P, shift), None);
+    assert_eq!(press(vk::E, shift), None);
+    assert_eq!(press(vk::E, Modifiers { ctrl: true, ..NONE }), None);
     assert_eq!(press(vk::F, Modifiers { ctrl: true, ..NONE }), None);
     assert_eq!(press(vk::F5, shift), None);
     assert_eq!(press(vk::C, ctrl_shift), None);

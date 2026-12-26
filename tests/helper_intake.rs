@@ -165,3 +165,21 @@ fn open_settings_and_step_file_are_checked() {
         assert!(helper(STEP_FILE, Some(bad)).is_none(), "{bad:?}");
     }
 }
+
+#[test]
+fn edit_in_notepad_is_checked() {
+    use qlite::open_file::{request, EDIT_IN_NOTEPAD};
+    use std::path::Path;
+    let ok = request(42, Path::new(r"C:\notes\todo.txt"));
+    assert!(matches!(helper(EDIT_IN_NOTEPAD, Some(&ok)), Some(Request::EditInNotepad(r)) if r.hwnd == 42 && r.path == Path::new(r"C:\notes\todo.txt")));
+    assert!(read(Window::DecoderBroker, EDIT_IN_NOTEPAD, Some(&ok)).is_none());
+    for bad in [
+        r"42|C:\notes\run.bat",
+        r"42|C:\notes\doc.txt:$DATA",
+        r"42|\\?\C:\notes\todo.txt",
+        r"0|C:\notes\todo.txt",
+        r"42|todo.txt",
+    ] {
+        assert!(helper(EDIT_IN_NOTEPAD, Some(bad)).is_none(), "{bad}");
+    }
+}

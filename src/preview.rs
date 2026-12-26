@@ -24,6 +24,7 @@ enum Over {
     Pin,
     Shield,
     Open,
+    Edit,
     ShowAll(show_all::Hit),
 }
 
@@ -99,6 +100,8 @@ pub struct Preview {
     title: String,
     /// Whether the title bar offers Open (in the file's default app).
     open: bool,
+    /// Whether the title bar offers Edit in Notepad.
+    edit: bool,
     /// The title bar as last drawn.
     title_bar: TitleBar,
     /// Whether paged documents show page thumbnails (the setting, or T).
@@ -155,6 +158,7 @@ impl Preview {
             caption: None,
             title: String::new(),
             open: false,
+            edit: false,
             title_bar: TitleBar::default(),
             thumbnails: false,
             strip: Strip::default(),
@@ -359,6 +363,11 @@ impl Preview {
         self.open = open;
     }
 
+    /// Whether the title bar offers Edit in Notepad for the shown file.
+    pub fn set_edit(&mut self, edit: bool) {
+        self.edit = edit;
+    }
+
     /// True if content point (`x`, `y`) is on a button of the title bar (the window lets
     /// Windows handle the rest of the strip: dragging, the window menu, double-click).
     pub fn over_title_button(&self, x: i32, y: i32) -> bool {
@@ -369,6 +378,11 @@ impl Preview {
     /// the file in its default app (the window does that).
     pub fn over_open(&self, x: i32, y: i32) -> bool {
         self.open && self.bar_hit(x, y) == Some(Button::Open)
+    }
+
+    /// True if content point (`x`, `y`) is on the title bar's Edit in Notepad button.
+    pub fn over_edit(&self, x: i32, y: i32) -> bool {
+        self.edit && self.bar_hit(x, y) == Some(Button::Edit)
     }
 
     /// Shows the Pin button, saying whether the window is pinned, or hides it (`None`).
@@ -399,6 +413,7 @@ impl Preview {
             || self.over_pin(x, y)
             || self.over_shield(x, y)
             || self.over_open(x, y)
+            || self.over_edit(x, y)
             || self.strip.on_strip(x, y)
             || self.show_all.hit(x, y).is_some()
     }
@@ -414,6 +429,8 @@ impl Preview {
             Over::Shield
         } else if self.over_open(x, y) {
             Over::Open
+        } else if self.over_edit(x, y) {
+            Over::Edit
         } else if let Some(hit) = self.show_all.hit(x, y) {
             Over::ShowAll(hit)
         } else {
@@ -537,7 +554,7 @@ impl Preview {
     /// [`over_pin`](Self::over_pin) first and pins or unpins itself.
     pub fn press(&mut self, x: i32, y: i32, extend: bool, measure: &dyn Measure) -> bool {
         self.pressed_toggle = false;
-        if self.over_pin(x, y) || self.over_shield(x, y) || self.over_open(x, y) {
+        if self.over_pin(x, y) || self.over_shield(x, y) || self.over_open(x, y) || self.over_edit(x, y) {
             self.pressed_toggle = true;
             return false;
         }
@@ -886,6 +903,7 @@ impl Preview {
                 Over::Pin => Some(Button::Pin),
                 Over::Shield => Some(Button::Shield),
                 Over::Open => Some(Button::Open),
+                Over::Edit => Some(Button::Edit),
                 _ => None,
             };
             let page = self.doc.page_at(&self.vp).zip(self.doc.page_count());
@@ -896,6 +914,7 @@ impl Preview {
                 pinned: self.pin,
                 protection: self.protection.as_ref(),
                 open: self.open,
+                edit: self.edit,
                 hover,
             };
             self.title_bar = TitleBar::draw(&mut frame, &self.vp, -strip_w, caption, &content, measure);

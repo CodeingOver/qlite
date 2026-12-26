@@ -13,6 +13,15 @@ use std::path::{Path, PathBuf};
 /// [`request`]. Answered 1 if taken.
 pub const OPEN_FILE: usize = 0x716c_6f66; // "qlof"
 
+/// Viewer -> Helper: open the text file this Preview shows in Notepad. The data is
+/// [`request`]. Answered 1 if taken.
+pub const EDIT_IN_NOTEPAD: usize = 0x716c_656e; // "qlen"
+
+/// Document kinds shown as plain/formatted text where "Edit in Notepad" makes sense.
+pub fn editable_kind(kind: &str) -> bool {
+    matches!(kind, "text" | "markdown" | "csv")
+}
+
 /// Types whose default action runs code, or hands the file to something that does. Lower
 /// case, without the dot. Windows' `AssocIsDangerous` is asked as well, in the Helper.
 const PROGRAMS: &[&str] = &[
@@ -118,5 +127,16 @@ mod tests {
         ] {
             assert!(!offered(Path::new(no)), "should refuse {no}");
         }
+    }
+
+    #[test]
+    fn editable_kinds_only_cover_text_documents() {
+        for ok in ["text", "markdown", "csv"] {
+            assert!(editable_kind(ok), "{ok}");
+        }
+        for no in ["pdf", "image", "folder", "zip", "video", "audio", "docx", "file-card", "sqlite", "svg"] {
+            assert!(!editable_kind(no), "{no}");
+        }
+        assert_ne!(EDIT_IN_NOTEPAD, OPEN_FILE);
     }
 }
