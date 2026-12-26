@@ -60,7 +60,7 @@ const PAGE_CLASS: PCWSTR = w!("qlite_settings_page");
 
 /// The window's client size, in 96-DPI pixels.
 const CLIENT_W: i32 = 500;
-const CLIENT_H: i32 = 584;
+const CLIENT_H: i32 = 652;
 
 // Control ids.
 const ID_TAB: i32 = 100;
@@ -73,6 +73,9 @@ const ID_VIEW: i32 = 130; // .. +4
 /// "Wheel turns pages", one per [`PAGE_WHEELS`] key.
 const ID_WHEEL: i32 = 135; // .. +3
 const ID_STARTUP: i32 = 140;
+const ID_ONTOP: i32 = 141;
+const ID_CLOSEBLUR: i32 = 142;
+const ID_TRAYICON: i32 = 143;
 // The type checkboxes have a range of their own, roomy enough for types still to come.
 const ID_TYPE: i32 = 300; // .. ID_TYPE_END
 const ID_TYPE_END: i32 = 360;
@@ -520,13 +523,17 @@ unsafe fn build(hinst: HINSTANCE) {
     }
     note(general, -1, "F, or the Fill / Fit button in a Preview, also changes Fill / Fit.", (22, 322, 420, 20));
     check(general, ID_THUMBS, "Page thumbnails beside PDFs and slides (T hides or shows them)", (22, 342, 430, 22));
+    group(general, "Window and tray", (8, 378, 452, 96));
+    check(general, ID_ONTOP, "Keep Preview always on top", (22, 400, 428, 22));
+    check(general, ID_CLOSEBLUR, "Close Preview when clicking outside", (22, 424, 428, 22));
+    check(general, ID_TRAYICON, "Show icon in system tray (re-run qlite.exe for Settings)", (22, 448, 428, 22));
     if admin {
         // Starting for everyone is the administrator's window's own box.
     } else if super::package::packaged() {
         // A Store install starts through its startup task, switched in Windows' Settings.
-        button(general, ID_STARTUP, "Start with Windows...", (10, 382, 180, 28));
+        button(general, ID_STARTUP, "Start with Windows...", (10, 482, 180, 28));
     } else {
-        check(general, ID_STARTUP, "Start qlite with Windows", (10, 384, 300, 22));
+        check(general, ID_STARTUP, "Start qlite with Windows", (10, 484, 300, 22));
     }
 
     // File types. Rows of 22 px keep the buttons and the autoplay box on the page with 16 rows.
@@ -658,7 +665,7 @@ unsafe fn build(hinst: HINSTANCE) {
         );
 
         for page in 0..4 {
-            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 434, 440, 20));
+            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 520, 440, 20));
         }
     }
 
@@ -765,6 +772,9 @@ fn setting_controls() -> Vec<(i32, usize, &'static str, &'static str)> {
     all.extend(PAGE_WHEELS.iter().enumerate().map(|(i, k)| (ID_WHEEL + i as i32, 0, "wheel_turns_pages", *k)));
     all.extend(SWITCHES.iter().enumerate().map(|(i, t)| (ID_TYPE + i as i32, 1, "types", t.name)));
     all.push((ID_THUMBS, 0, "view", "thumbnails"));
+    all.push((ID_ONTOP, 0, "view", "always_on_top"));
+    all.push((ID_CLOSEBLUR, 0, "view", "close_on_blur"));
+    all.push((ID_TRAYICON, 0, "view", "tray_icon"));
     all.push((ID_AUTOPLAY, 1, "media", "autoplay"));
     all.extend(opt_in_apps().enumerate().filter_map(|(i, m)| spec(m).setting.map(|k| (ID_APP + i as i32, 2, "apps", k))));
     all.extend([
@@ -844,6 +854,9 @@ fn fill() {
     set_check(ID_SPACE, saved.space_to_app);
     set_check(ID_AUTOPLAY, saved.autoplay);
     set_check(ID_THUMBS, saved.thumbnails);
+    set_check(ID_ONTOP, saved.always_on_top);
+    set_check(ID_CLOSEBLUR, saved.close_on_blur);
+    set_check(ID_TRAYICON, saved.tray_icon);
     set_text(item(ID_ROWS), &saved.max_rows.to_string());
     set_text(item(ID_COLS), &saved.max_cols.to_string());
     set_check(ID_SANDBOX, saved.sandbox);
@@ -967,6 +980,9 @@ fn gather() -> Result<(Settings, bool), (usize, &'static str)> {
     s.space_to_app = checked(ID_SPACE);
     s.autoplay = checked(ID_AUTOPLAY);
     s.thumbnails = checked(ID_THUMBS);
+    s.always_on_top = checked(ID_ONTOP);
+    s.close_on_blur = checked(ID_CLOSEBLUR);
+    s.tray_icon = checked(ID_TRAYICON);
     s.sandbox = checked(ID_SANDBOX);
     s.container_only = checked(ID_CONTAINERONLY);
     s.shield = checked(ID_SHIELD);
@@ -1560,6 +1576,9 @@ fn admin_fill() {
     set_tri(ID_SPACE, on("apps", "space_to_app", v.space_to_app));
     set_tri(ID_AUTOPLAY, on("media", "autoplay", v.autoplay));
     set_tri(ID_THUMBS, on("view", "thumbnails", v.thumbnails));
+    set_tri(ID_ONTOP, on("view", "always_on_top", v.always_on_top));
+    set_tri(ID_CLOSEBLUR, on("view", "close_on_blur", v.close_on_blur));
+    set_tri(ID_TRAYICON, on("view", "tray_icon", v.tray_icon));
     set_text(item(ID_ROWS), &if before.sets("sheet", "max_rows") { v.max_rows.to_string() } else { String::new() });
     set_text(item(ID_COLS), &if before.sets("sheet", "max_cols") { v.max_cols.to_string() } else { String::new() });
     set_tri(ID_SANDBOX, on("security", "sandbox", v.sandbox));
@@ -1657,10 +1676,13 @@ fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
             take(("apps", key), true);
         }
     }
-    let bools: [(i32, &'static str, &'static str, fn(&mut Settings, bool)); 10] = [
+    let bools: [(i32, &'static str, &'static str, fn(&mut Settings, bool)); 13] = [
         (ID_SPACE, "apps", "space_to_app", |s, v| s.space_to_app = v),
         (ID_AUTOPLAY, "media", "autoplay", |s, v| s.autoplay = v),
         (ID_THUMBS, "view", "thumbnails", |s, v| s.thumbnails = v),
+        (ID_ONTOP, "view", "always_on_top", |s, v| s.always_on_top = v),
+        (ID_CLOSEBLUR, "view", "close_on_blur", |s, v| s.close_on_blur = v),
+        (ID_TRAYICON, "view", "tray_icon", |s, v| s.tray_icon = v),
         (ID_SANDBOX, "security", "sandbox", |s, v| s.sandbox = v),
         (ID_CONTAINERONLY, "security", "container_only", |s, v| s.container_only = v),
         (ID_SHIELD, "security", "shield", |s, v| s.shield = v),

@@ -41,6 +41,8 @@ pub enum Want<'a> {
 pub struct FolderEntry {
     pub name: String,
     pub is_dir: bool,
+    /// True for a symbolic link or junction (never recursed into when scanning subfolders).
+    pub is_link: bool,
     /// None where it couldn't be read.
     pub size: Option<u64>,
     pub modified: Option<std::time::SystemTime>,
@@ -103,11 +105,14 @@ impl Broker for Direct {
         let dir = std::fs::read_dir(path)?;
         Ok(Box::new(dir.flatten().map(|e| {
             // On Windows both come from the directory enumeration itself, with no extra I/O.
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-            let meta = e.metadata().ok();
+            let ft = e.file_type().ok();
+            let is_dir = ft.is_some_and(|t| t.is_dir());
+            let is_link = ft.is_some_and(|t| t.is_symlink());
+            let meta = if is_link { None } else { e.metadata().ok() };
             FolderEntry {
                 name: e.file_name().to_string_lossy().into_owned(),
                 is_dir,
+                is_link,
                 size: meta.as_ref().map(|m| m.len()),
                 modified: meta.as_ref().and_then(|m| m.modified().ok()),
             }

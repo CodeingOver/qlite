@@ -100,3 +100,60 @@ fn an_empty_folder_says_so() {
     let t = texts(&mut open(dir.path()), Viewport::new(600, 400));
     assert_eq!(t, vec!["This folder is empty"]);
 }
+
+#[test]
+fn subfolders_show_recursive_sizes_and_expand_on_click() {
+    let dir = TempDir::new("folder-tree");
+    std::fs::create_dir_all(dir.join("ATTVBMTT").join("sub")).unwrap();
+    std::fs::write(dir.join("ATTVBMTT").join("notes.txt"), vec![b'a'; 2048]).unwrap();
+    std::fs::write(dir.join("ATTVBMTT").join("sub").join("deep.bin"), vec![b'b'; 1024]).unwrap();
+    std::fs::create_dir(dir.join("empty")).unwrap();
+
+    let mut doc = open(dir.path());
+    let vp = Viewport::new(600, 400);
+    let t = texts(&mut doc, vp);
+    assert!(t.iter().any(|s| s == "2 files in 3 folders, 3.0 KB"), "recursive summary: {t:?}");
+    assert!(t.iter().any(|s| s == "3.0 KB"), "ATTVBMTT recursive size: {t:?}");
+    assert!(t.iter().any(|s| s == "0 bytes"), "empty folder is genuinely 0 bytes: {t:?}");
+    assert!(!t.iter().any(|s| s == "notes.txt"), "starts collapsed: {t:?}");
+
+    // Find the y coordinate of ATTVBMTT and click it to expand.
+    let frame = doc.view(&vp, &FixedMeasure);
+    let row = frame
+        .items
+        .iter()
+        .find_map(|it| match it {
+            qlite::documents::Item::Text { rect, text, .. } if text == "ATTVBMTT" => Some(*rect),
+            _ => None,
+        })
+        .expect("ATTVBMTT text rect");
+    assert!(doc.click(&vp, &FixedMeasure, row.x + 4, row.y + 4).is_some());
+    let expanded = texts(&mut doc, vp);
+    assert!(expanded.iter().any(|s| s == "notes.txt"), "expanded child file visible: {expanded:?}");
+    assert!(expanded.iter().any(|s| s == "sub"), "expanded child folder visible: {expanded:?}");
+    assert!(expanded.iter().any(|s| s == "1.0 KB"), "nested subfolder size already cached: {expanded:?}");
+    assert!(expanded.iter().any(|s| s == "2 files in 3 folders, 3.0 KB"), "no double counting: {expanded:?}");
+
+    // Clicking again collapses it.
+    assert!(doc.click(&vp, &FixedMeasure, row.x + 4, row.y + 4).is_some());
+    let collapsed = texts(&mut doc, vp);
+    assert!(!collapsed.iter().any(|s| s == "notes.txt"), "collapsed again: {collapsed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_subfolders_are_skipped_without_looping() {
+    let dir = TempDir::new("folder-symlink");
+    std::fs::create_dir(dir.join("real")).unwrap();
+    std::fs::write(dir.join("real").join("data.bin"), vec![b'z'; 512]).unwrap();
+    std::os::unix::fs::symlink(dir.path(), dir.join("loop")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), dir.join("real").join("inner_loop")).unwrap();
+
+    let mut doc = open(dir.path());
+    let vp = Viewport::new(600, 400);
+    let t = texts(&mut doc, vp);
+    assert!(t.iter().any(|s| s == "512 bytes"), "real folder size counted: {t:?}");
+    // On Unix DirEntry::file_type() does not follow symlinks, so `loop` appears as a link entry
+    // (not a directory) while `inner_loop` is skipped entirely by walk_dir; neither recurses.
+    assert!(t.iter().any(|s| s == "2 files in 1 folder, 512 bytes"), "symlink loops skipped: {t:?}");
+}

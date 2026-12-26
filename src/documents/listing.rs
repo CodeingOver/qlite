@@ -164,6 +164,49 @@ pub fn new_with(
     Box::new(doc)
 }
 
+/// One direct child of a real filesystem folder, with symlink/junction flag so traversal never
+/// follows links or junctions out of the previewed folder.
+pub struct DirChild {
+    pub entry: Entry,
+    pub is_link: bool,
+}
+
+/// Lists direct children of a subfolder (slash-separated relative path), up to `limit` entries.
+pub type ListSub = Arc<dyn Fn(&str, usize) -> Result<Vec<DirChild>, String> + Send + Sync>;
+
+/// Caps for the background recursive folder size scan.
+const MAX_SCAN_ENTRIES: usize = 50_000;
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_MS: u64 = 10_000;
+const MAX_STAT_DIRS: usize = 4_096;
+
+/// A real filesystem folder listing: lists direct children immediately, computes recursive
+/// subfolder sizes on a background thread (skipping symlinks/junctions), and loads a
+/// subfolder's contents on click.
+pub fn new_folder(
+    entries: impl Entries + 'static,
+    list_sub: ListSub,
+    root_links: Arc<Mutex<std::collections::HashSet<String>>>,
+    ctx: &OpenContext,
+    again: Again,
+) -> Box<dyn Document> {
+    let bg = host(ctx);
+    let mut doc = Listing::blank("folder", "This folder is empty", bg, ctx, None);
+    doc.again = (ctx.embedded_rows.is_none()).then_some(again);
+    doc.counts_rest = true;
+    doc.source = Some(Box::new(entries));
+    doc.folder = Some(FolderTree {
+        list_sub,
+        scan: Arc::new(FolderScan {
+            links: root_links,
+            ..FolderScan::default()
+        }),
+        applied_version: 0,
+        started: false,
+    });
+    Box::new(doc)
+}
+
 /// A listing of one file (what a compressed file that holds no tar holds). With `size`, the
 /// size column shows "…" until the job has found it.
 pub fn single(entry: Entry, size: Option<SizeJob>, kind: &'static str, ctx: &OpenContext) -> Box<dyn Document> {
@@ -418,6 +461,32 @@ fn count(entries: &mut dyn Entries, shared: &Shared, news: &mut News) {
     news.now();
 }
 
+/// Recursive statistics for one folder during a background scan.
+#[derive(Clone, Copy, Default)]
+struct DirStat {
+    bytes: u64,
+    files: usize,
+    dirs: usize,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct FolderScan {
+    stats: Mutex<HashMap<String, DirStat>>,
+    /// Relative paths of subfolders that are symlinks/junctions (never traversed).
+    links: Arc<Mutex<std::collections::HashSet<String>>>,
+    done: AtomicBool,
+    stop: AtomicBool,
+    version: AtomicU64,
+}
+
+struct FolderTree {
+    list_sub: ListSub,
+    scan: Arc<FolderScan>,
+    applied_version: u64,
+    started: bool,
+}
+
 /// One line of the listing: a folder or a file, indented under the folders that hold it.
 struct Row {
     /// The last part of the entry's path.
@@ -431,6 +500,10 @@ struct Row {
     /// A folder's path inside the archive ("a/b"), which keeps it open or closed when the rows
     /// are rebuilt; a file's name as the archive gives it, to copy it out by.
     path: String,
+    /// For a real filesystem folder: whether its direct children have been loaded into `rows`.
+    loaded: bool,
+    /// True once known to hold zero items (or to be a symlink/junction not expanded).
+    no_arrow: bool,
 }
 
 impl Row {
@@ -505,6 +578,8 @@ struct Listing {
     settled: bool,
     /// The bar's buttons as last drawn: Copy to..., Clear, and the whole bar.
     bar: Option<(Rect, Rect, Rect)>,
+    /// Real filesystem folder state (lazy expand + recursive size scan).
+    folder: Option<FolderTree>,
 }
 
 /// A "Copy to..." in progress: the files are unpacked into a staging folder on a thread,
@@ -576,6 +651,9 @@ pub const COPY_CAP: u64 = 4 << 30;
 impl Drop for Listing {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        if let Some(f) = &self.folder {
+            f.scan.stop.store(true, Relaxed);
+        }
         self.close_inside();
         // A copy still under way removes its staging folder (and then this one) when done.
         if let Some(job) = &self.copy {
@@ -633,6 +711,7 @@ impl Listing {
             show_all: None,
             counts_rest: true,
             settled: false,
+            folder: None,
         }
     }
 
@@ -991,7 +1070,7 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
             open.push((part, rows.len()));
             tally.dirs += 1;
             sizes.push(Some(0));
-            rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size: String::new(), date: if own { date(e) } else { String::new() }, path });
+            rows.push(Row { name: part.to_string(), depth: open.len() - 1, is_dir: true, size: String::new(), date: if own { date(e) } else { String::new() }, path, loaded: false, no_arrow: false });
         }
         if *is_dir {
             continue;
@@ -1016,7 +1095,7 @@ fn rows(entries: &[Entry], complete: bool) -> (Vec<Row>, Tally) {
         } else {
             p[p.len() - 1].to_string()
         };
-        rows.push(Row { name: leaf, depth: open.len(), is_dir: false, size: String::new(), date: date(e), path: e.name.clone() });
+        rows.push(Row { name: leaf, depth: open.len(), is_dir: false, size: String::new(), date: date(e), path: e.name.clone(), loaded: true, no_arrow: false });
     }
     for (row, size) in rows.iter_mut().zip(sizes) {
         if let Some(n) = size.filter(|_| complete || !row.is_dir) {
@@ -1051,9 +1130,32 @@ impl Listing {
                     start(self.bg, move || count(&mut *source, &shared, &mut News::new(wake)));
                 }
             }
+            if let Some(tree) = &mut self.folder {
+                if !tree.started {
+                    tree.started = true;
+                    let links = tree.scan.links.lock().unwrap_or_else(|p| p.into_inner());
+                    let top_dirs: Vec<String> = self
+                        .rows
+                        .iter()
+                        .filter(|r| r.is_dir && !links.contains(&r.path))
+                        .map(|r| r.path.clone())
+                        .collect();
+                    drop(links);
+                    if top_dirs.is_empty() {
+                        tree.scan.done.store(true, Relaxed);
+                    } else {
+                        let list_sub = Arc::clone(&tree.list_sub);
+                        let scan = Arc::clone(&tree.scan);
+                        let wake = self.bg.wake;
+                        start(self.bg, move || scan_folder(&top_dirs, &list_sub, &scan, &mut News::new(wake)));
+                    }
+                }
+            }
+            self.sync_folder_stats();
             return;
         }
         if self.cheap {
+            self.sync_folder_stats();
             return;
         }
         let shared = Arc::clone(&self.shared);
@@ -1090,6 +1192,105 @@ impl Listing {
         }
     }
 
+    /// Updates folder rows' sizes and arrow flags from completed background scan entries.
+    fn sync_folder_stats(&mut self) {
+        let Some(tree) = &mut self.folder else { return };
+        let version = tree.scan.version.load(Relaxed);
+        let done = tree.scan.done.load(Relaxed);
+        if version == tree.applied_version && !done {
+            return;
+        }
+        tree.applied_version = version;
+        let stats = tree.scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let links = tree.scan.links.lock().unwrap_or_else(|p| p.into_inner());
+        for row in &mut self.rows {
+            if !row.is_dir {
+                continue;
+            }
+            if links.contains(&row.path) {
+                row.size = String::new();
+                row.no_arrow = true;
+            } else if let Some(st) = stats.get(&row.path) {
+                let plus = if st.truncated { "+" } else { "" };
+                row.size = format!("{}{plus}", size_text(st.bytes));
+                if st.files == 0 && st.dirs == 0 && !st.truncated {
+                    row.no_arrow = true;
+                }
+            } else if !done && !row.path.contains('/') {
+                row.size = "\u{2026}".to_string();
+            }
+        }
+    }
+
+    /// Loads direct children of real filesystem folder row `at` and inserts them indented under it.
+    fn expand_folder(&mut self, at: usize) {
+        let Some(tree) = &self.folder else { return };
+        if self.rows[at].loaded {
+            return;
+        }
+        let parent_path = self.rows[at].path.clone();
+        let depth = self.rows[at].depth + 1;
+        if depth > MAX_SCAN_DEPTH {
+            self.rows[at].loaded = true;
+            self.rows[at].no_arrow = true;
+            return;
+        }
+        let list_sub = Arc::clone(&tree.list_sub);
+        let scan = Arc::clone(&tree.scan);
+        let Ok(mut children) = list_sub(&parent_path, CAP) else {
+            self.rows[at].loaded = true;
+            self.rows[at].no_arrow = true;
+            return;
+        };
+        children.sort_by(|a, b| {
+            b.entry.is_dir.cmp(&a.entry.is_dir)
+                .then_with(|| a.entry.name.to_lowercase().cmp(&b.entry.name.to_lowercase()))
+                .then_with(|| a.entry.name.cmp(&b.entry.name))
+        });
+        let stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+        let mut links = scan.links.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inserted = Vec::with_capacity(children.len());
+        for child in children {
+            let e = child.entry;
+            let rel = format!("{parent_path}/{}", e.name);
+            let is_link = child.is_link;
+            if e.is_dir && is_link {
+                links.insert(rel.clone());
+            }
+            let (size, no_arrow) = if e.is_dir {
+                if is_link {
+                    (String::new(), true)
+                } else if let Some(st) = stats.get(&rel) {
+                    let plus = if st.truncated { "+" } else { "" };
+                    (format!("{}{plus}", size_text(st.bytes)), st.files == 0 && st.dirs == 0 && !st.truncated)
+                } else {
+                    (String::new(), false)
+                }
+            } else {
+                (e.size.map(size_text).unwrap_or_default(), false)
+            };
+            let modified = date(&e);
+            inserted.push(Row {
+                name: e.name,
+                depth,
+                is_dir: e.is_dir,
+                size,
+                date: modified,
+                path: rel,
+                loaded: !e.is_dir,
+                no_arrow,
+            });
+        }
+        drop(links);
+        drop(stats);
+        self.rows[at].loaded = true;
+        if inserted.is_empty() {
+            self.rows[at].no_arrow = true;
+        } else {
+            self.rows.splice(at + 1..at + 1, inserted);
+        }
+    }
+
     /// True if the listing stopped short of the source's end and can read it all.
     fn can_show_all(&self) -> bool {
         let shared = &self.shared;
@@ -1122,10 +1323,12 @@ impl Listing {
         });
     }
 
-    /// Whether a folder starts open: every folder of a listing that fits on a screen or two;
-    /// in a longer one only the top level (and the one folder at the top, if everything is in
-    /// one), so a big archive opens as a short list of folders.
+    /// Whether a folder starts open: real filesystem folders start collapsed until clicked;
+    /// archive listings open every folder when short, else only a single root folder.
     fn open_by_default(&self, row: &Row, roots: usize) -> bool {
+        if self.folder.is_some() {
+            return false;
+        }
         self.rows.len() <= OPEN_ALL_UP_TO || (roots == 1 && row.depth == 0)
     }
 
@@ -1159,15 +1362,29 @@ impl Listing {
         let more_dirs = self.shared.more_dirs.load(Relaxed).min(more);
         let counting = self.shared.phase.load(Relaxed) != DONE;
         let uncounted = self.shared.uncounted.load(Relaxed);
-        let plus = if (counting && more > 0) || uncounted { "+" } else { "" };
-        let files = self.tally.files.saturating_add(more - more_dirs);
-        let dirs = self.tally.dirs.saturating_add(more_dirs);
+        let mut files = self.tally.files.saturating_add(more - more_dirs);
+        let mut dirs = self.tally.dirs.saturating_add(more_dirs);
+        let mut bytes = self.tally.bytes.saturating_add(self.shared.more_bytes.load(Relaxed));
+        let mut truncated = false;
+        let mut scanning = false;
+        if let Some(tree) = &self.folder {
+            scanning = !tree.scan.done.load(Relaxed);
+            let stats = tree.scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+            for (rel, st) in stats.iter() {
+                if !rel.contains('/') {
+                    files = files.saturating_add(st.files);
+                    dirs = dirs.saturating_add(st.dirs);
+                    bytes = bytes.saturating_add(st.bytes);
+                    truncated |= st.truncated;
+                }
+            }
+        }
+        let plus = if (counting && more > 0) || uncounted || truncated || scanning { "+" } else { "" };
         let count = |n: usize, one: &str, many: &str| format!("{n}{plus} {}", if n == 1 { one } else { many });
         let mut s = count(files, "file", "files");
         if dirs > 0 {
             s = format!("{s} in {}", count(dirs, "folder", "folders"));
         }
-        let bytes = self.tally.bytes.saturating_add(self.shared.more_bytes.load(Relaxed));
         if bytes > 0 && !self.late_size {
             s = format!("{s}, {}{plus}", size_text(bytes));
         }
@@ -1207,6 +1424,87 @@ fn and_more(more: usize) -> String {
     } else {
         String::new()
     }
+}
+
+struct ScanBudget {
+    entries: usize,
+    started: Instant,
+}
+
+/// Computes recursive sizes for each top-level subfolder in `top_dirs`, respecting entry,
+/// depth, and wall-time caps, and skipping symbolic links/junctions.
+fn scan_folder(top_dirs: &[String], list_sub: &ListSub, scan: &FolderScan, news: &mut News) {
+    let mut budget = ScanBudget { entries: 0, started: Instant::now() };
+    for rel in top_dirs {
+        if scan.stop.load(Relaxed) {
+            return;
+        }
+        let stat = walk_dir(rel, 1, list_sub, scan, &mut budget, news);
+        if scan.stop.load(Relaxed) {
+            return;
+        }
+        let mut stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+        stats.insert(rel.clone(), stat);
+        drop(stats);
+        scan.version.fetch_add(1, Relaxed);
+        news.tell();
+    }
+    scan.done.store(true, Relaxed);
+    scan.version.fetch_add(1, Relaxed);
+    news.now();
+}
+
+fn walk_dir(rel: &str, depth: usize, list_sub: &ListSub, scan: &FolderScan, budget: &mut ScanBudget, news: &mut News) -> DirStat {
+    if scan.stop.load(Relaxed) {
+        return DirStat::default();
+    }
+    if depth > MAX_SCAN_DEPTH || budget.entries >= MAX_SCAN_ENTRIES || budget.started.elapsed().as_millis() as u64 >= MAX_SCAN_MS {
+        return DirStat { truncated: true, ..DirStat::default() };
+    }
+    let remain = MAX_SCAN_ENTRIES.saturating_sub(budget.entries);
+    let Ok(children) = list_sub(rel, remain.saturating_add(1)) else {
+        return DirStat { truncated: true, ..DirStat::default() };
+    };
+    let mut stat = DirStat::default();
+    for child in children {
+        if scan.stop.load(Relaxed) {
+            return stat;
+        }
+        if budget.entries >= MAX_SCAN_ENTRIES || budget.started.elapsed().as_millis() as u64 >= MAX_SCAN_MS {
+            stat.truncated = true;
+            break;
+        }
+        budget.entries += 1;
+        if child.is_link {
+            if child.entry.is_dir {
+                let child_rel = format!("{rel}/{}", child.entry.name);
+                scan.links.lock().unwrap_or_else(|p| p.into_inner()).insert(child_rel);
+            }
+            continue;
+        }
+        if child.entry.is_dir {
+            stat.dirs = stat.dirs.saturating_add(1);
+            let child_rel = format!("{rel}/{}", child.entry.name);
+            let sub = walk_dir(&child_rel, depth + 1, list_sub, scan, budget, news);
+            stat.bytes = stat.bytes.saturating_add(sub.bytes);
+            stat.files = stat.files.saturating_add(sub.files);
+            stat.dirs = stat.dirs.saturating_add(sub.dirs);
+            stat.truncated |= sub.truncated;
+            if depth <= 8 && !scan.stop.load(Relaxed) {
+                let mut stats = scan.stats.lock().unwrap_or_else(|p| p.into_inner());
+                if stats.len() < MAX_STAT_DIRS {
+                    stats.insert(child_rel, sub);
+                    scan.version.fetch_add(1, Relaxed);
+                }
+                drop(stats);
+                news.tell();
+            }
+        } else {
+            stat.files = stat.files.saturating_add(1);
+            stat.bytes = stat.bytes.saturating_add(child.entry.size.unwrap_or(0));
+        }
+    }
+    stat
 }
 
 /// A folder in box `r`, from flat fills only (shapes would start GDI+ for every listing, about
@@ -1318,7 +1616,7 @@ impl Document for Listing {
                         f.fill(Rect::new(pad / 2, y, (vp.width - pad).max(0), row_h), stripe);
                     }
                     let x = pad + r.depth.min(32) as i32 * indent;
-                    if r.is_dir {
+                    if r.is_dir && !r.no_arrow {
                         arrow(&mut f, x + arrow_w / 2, y + row_h / 2, vp.px(4), self.opens[at], colors.dim);
                     }
                     let x = x + arrow_w;
@@ -1405,16 +1703,19 @@ impl Document for Listing {
             return Some(*vp);
         }
         let at = self.row_at(vp, m, y)?;
-        let row = &self.rows[at];
-        if !row.is_dir {
+        if !self.rows[at].is_dir {
             if !self.opens_files() {
                 return None;
             }
             self.open_inside(at, vp);
             return Some(vp.scrolled(0, 0));
         }
+        let path = self.rows[at].path.clone();
         let open = !self.opens[at];
-        self.toggled.insert(row.path.clone(), open);
+        if open && !self.rows[at].loaded && self.folder.is_some() {
+            self.expand_folder(at);
+        }
+        self.toggled.insert(path, open);
         self.shown();
         Some(*vp)
     }

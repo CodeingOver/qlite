@@ -230,6 +230,13 @@ image = "fit"   # single pictures; fill scrolls a tall screenshot at window widt
 # A strip of page thumbnails on the left of PDFs, slide decks and multi-page TIFFs (when the
 # window is wide enough); click one to go to that page. T in a Preview hides or shows it.
 thumbnails = true
+# Show qlite's icon in the system tray. When false, launch qlite.exe again to open Settings.
+tray_icon = true
+# Keep Preview windows above other windows (like always-on-top). When false, Preview opens in
+# front of Explorer once and other windows can cover it.
+always_on_top = true
+# Close the live Preview when you click outside it (pinned windows stay open).
+close_on_blur = false
 
 [wheel_turns_pages]
 # true: one mouse wheel notch goes to the next or previous page, as Page Down does in Fit.
@@ -372,6 +379,12 @@ pub struct Settings {
     /// Whether paged files (PDF, slides, multi-page TIFF) show a strip of page thumbnails on
     /// the left. T in a Preview switches it.
     pub thumbnails: bool,
+    /// Whether the Helper shows its icon in the system tray.
+    pub tray_icon: bool,
+    /// Whether Preview windows stay above other windows (PowerToys Peek style toggle).
+    pub always_on_top: bool,
+    /// Whether the live Preview closes when clicking outside it.
+    pub close_on_blur: bool,
     /// Whether audio and video start playing as soon as they open.
     pub autoplay: bool,
     /// How loud audio and video play, 0 to [`MAX_VOLUME`].
@@ -410,6 +423,9 @@ impl Default for Settings {
             container_only: false,
             shield: false,
             thumbnails: true,
+            tray_icon: true,
+            always_on_top: true,
+            close_on_blur: false,
             autoplay: true,
             volume: MAX_VOLUME,
             program_hash: false,
@@ -743,6 +759,9 @@ const FIELDS: &[Field] = &[
         },
     },
     flag!("view", "thumbnails", thumbnails),
+    flag!("view", "tray_icon", tray_icon),
+    flag!("view", "always_on_top", always_on_top),
+    flag!("view", "close_on_blur", close_on_blur),
     Field {
         section: "wheel_turns_pages",
         keys: Keys::PageWheels,

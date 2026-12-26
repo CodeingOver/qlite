@@ -44,6 +44,8 @@ const CMD_THEME: usize = 10;
 /// The tray window (an HWND as isize, so other threads can reach it).
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static ICON_VISIBLE: AtomicBool = AtomicBool::new(true);
+static ICON_ADDED: AtomicBool = AtomicBool::new(false);
 /// The theme choice, as [`Choice::code`].
 static THEME: AtomicUsize = AtomicUsize::new(0);
 static SEND: OnceLock<fn(Event)> = OnceLock::new();
@@ -76,10 +78,11 @@ fn icon_data() -> NOTIFYICONDATAW {
     }
 }
 
-/// Creates the hidden tray window and adds the icon. Call on the thread that runs the
-/// message loop; menu picks are passed to `send`.
-pub fn create(send: fn(Event)) {
+/// Creates the hidden tray window and adds the icon when `visible`. Call on the thread that runs
+/// the message loop; menu picks are passed to `send`.
+pub fn create(send: fn(Event), visible: bool) {
     let _ = SEND.set(send);
+    ICON_VISIBLE.store(visible, Ordering::Relaxed);
     unsafe {
         let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -109,7 +112,26 @@ pub fn create(send: fn(Event)) {
         };
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
     }
-    add_icon();
+    if visible {
+        add_icon();
+    }
+}
+
+/// Shows or hides the tray icon immediately. Safe to call from any thread.
+pub fn set_visible(visible: bool) {
+    ICON_VISIBLE.store(visible, Ordering::Relaxed);
+    if window().0.is_null() {
+        return;
+    }
+    if visible {
+        if !ICON_ADDED.load(Ordering::Relaxed) {
+            add_icon();
+        }
+    } else if ICON_ADDED.swap(false, Ordering::Relaxed) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data());
+        }
+    }
 }
 
 /// The app icon at the tray's size for the system DPI (the taskbar draws tray icons at the
@@ -129,13 +151,18 @@ fn load_icon() -> HICON {
 }
 
 fn add_icon() {
+    if !ICON_VISIBLE.load(Ordering::Relaxed) || window().0.is_null() {
+        return;
+    }
     let mut nid = icon_data();
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = load_icon();
     fill(&mut nid.szTip, tip());
     unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            ICON_ADDED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -151,6 +178,9 @@ fn tip() -> &'static str {
 /// Shows the pause state on the icon's tooltip and the menu's check mark.
 pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::Relaxed);
+    if !ICON_ADDED.load(Ordering::Relaxed) {
+        return;
+    }
     let mut nid = icon_data();
     nid.uFlags = NIF_TIP;
     fill(&mut nid.szTip, tip());
@@ -161,6 +191,9 @@ pub fn set_paused(paused: bool) {
 
 /// A tray notice (balloon / toast). Never waits on the user.
 pub fn notify(text: &str) {
+    if !ICON_ADDED.load(Ordering::Relaxed) {
+        return;
+    }
     let mut nid = icon_data();
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
@@ -350,16 +383,20 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data());
+                if ICON_ADDED.swap(false, Ordering::Relaxed) {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data());
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
             // Display scaling changed: redraw the icon at the new size so it stays sharp.
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
-                let mut nid = icon_data();
-                nid.uFlags = NIF_ICON;
-                nid.hIcon = load_icon();
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                if ICON_ADDED.load(Ordering::Relaxed) {
+                    let mut nid = icon_data();
+                    nid.uFlags = NIF_ICON;
+                    nid.hIcon = load_icon();
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // Windows switched between light and dark apps: menus follow it next time.
@@ -369,6 +406,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             // Explorer restarted: the taskbar forgot our icon.
             m if Some(&m) == TASKBAR_CREATED.get() => {
+                ICON_ADDED.store(false, Ordering::Relaxed);
                 add_icon();
                 LRESULT(0)
             }

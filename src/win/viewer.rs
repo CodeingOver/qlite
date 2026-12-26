@@ -202,15 +202,17 @@ unsafe fn leave_host(hwnd: HWND) {
         }
     });
     let flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    let on_top = STATE.with(|s| s.borrow().as_ref().is_none_or(|v| v.settings.always_on_top));
+    let z = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
     match BEFORE_HOST.with(|b| b.take()) {
         // Where it was before the host moved it.
         Some(r) => {
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            let _ = SetWindowPos(hwnd, z, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
         }
         // Opened hosted: where an ordinary Preview would open.
         None => {
             let at = placement::initial_rect(saved);
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, at.x, at.y, at.width, at.height, flags);
+            let _ = SetWindowPos(hwnd, z, at.x, at.y, at.width, at.height, flags);
         }
     }
 }
@@ -691,8 +693,23 @@ unsafe fn dismiss(hwnd: HWND) {
     trace("retired");
 }
 
+unsafe fn apply_topmost(hwnd: HWND, on_top: bool, bring_front: bool) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    if on_top {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    } else if bring_front {
+        // Place cleanly above the focused Explorer window once, then release topmost so other
+        // apps can cover the Preview later.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    } else {
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+}
+
 unsafe fn raise(hwnd: HWND) {
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let on_top = hosted() || STATE.with(|s| s.borrow().as_ref().is_none_or(|v| v.settings.always_on_top));
+    apply_topmost(hwnd, on_top, true);
 }
 
 /// Opens the file on show again, keeping the scroll position and zoom (F5, or a pinned
@@ -930,11 +947,12 @@ unsafe fn run_window(title: &str, saved: Option<WindowRect>, host: Option<HostSp
     super::caption::start(host.is_none() && super::caption::possible());
     // Stepped off any pinned window sitting where the Preview would open.
     let at = placement::off_pinned(placement::initial_rect(saved), &win_instance::our_pinned_windows());
+    let on_top = host.is_some() || STATE.with(|s| s.borrow().as_ref().is_none_or(|v| v.settings.always_on_top));
+    let ex_style = if on_top { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
     let Ok(hwnd) = CreateWindowExW(
-        // Topmost: the Viewer is started from the background (the Helper) and shown without
-        // activation, so Windows would otherwise put it behind the Explorer window that has
-        // the focus. A Preview is short-lived and closes on Space/Esc.
-        WS_EX_TOPMOST,
+        // Topmost when enabled (default): started from background and shown without activation,
+        // so `raise()` places it in front of Explorer either way (and releases topmost when off).
+        ex_style,
         class,
         PCWSTR(wide.as_ptr()),
         // Not WS_VISIBLE: show and paint in one step below rather than waiting for WM_PAINT
@@ -1078,6 +1096,39 @@ fn navigate(hwnd: HWND, nav: Nav) {
     });
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// Asks the Helper to step the file manager's selection if the live Preview cannot scroll in
+/// `nav`'s direction (so arrows always work while focused on cards, short folders, images, etc.).
+fn maybe_step_file(nav: Nav) -> bool {
+    let dir = STATE.with(|s| {
+        let s = s.borrow();
+        let v = s.as_ref()?;
+        if v.bench || v.hidden || v.shown.pinned() || hosted() {
+            return None;
+        }
+        let p = v.shown.preview();
+        match nav {
+            Nav::LineLeft if !p.can_scroll_x() => Some(handover::StepDir::Left),
+            Nav::LineRight if !p.can_scroll_x() => Some(handover::StepDir::Right),
+            Nav::LineUp if !p.can_scroll_y() => Some(handover::StepDir::Up),
+            Nav::LineDown if !p.can_scroll_y() => Some(handover::StepDir::Down),
+            _ => None,
+        }
+    });
+    let Some(dir) = dir else { return false };
+    step_file(dir);
+    true
+}
+
+fn step_file(dir: handover::StepDir) {
+    let live = STATE.with(|s| s.borrow().as_ref().is_some_and(|v| !v.bench && !v.hidden && !v.shown.pinned()));
+    if !live || hosted() {
+        return;
+    }
+    if let Some(helper) = win_instance::helper_window() {
+        win_instance::send(helper, handover::STEP_FILE, Some(Path::new(handover::step_message(dir))));
     }
 }
 
@@ -1227,7 +1278,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         media_key(hwnd, key);
                     }
                     Some(Action::Move { play, nav }) => {
-                        if !play.is_some_and(|key| media_key(hwnd, key)) {
+                        if !play.is_some_and(|key| media_key(hwnd, key)) && !maybe_step_file(nav) {
                             navigate(hwnd, nav);
                         }
                     }
@@ -1239,6 +1290,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_SYSKEYDOWN if key_action(VIRTUAL_KEY(wparam.0 as u16)) == Some(qlite::hotkey::Action::PreviewKey) => {
                 close_on_preview_key(hwnd);
                 LRESULT(0)
+            }
+            // Alt+Arrow always steps to the adjacent file in Explorer even on scrollable documents.
+            WM_SYSKEYDOWN => {
+                let dir = match VIRTUAL_KEY(wparam.0 as u16) {
+                    VK_LEFT => Some(handover::StepDir::Left),
+                    VK_RIGHT => Some(handover::StepDir::Right),
+                    VK_UP => Some(handover::StepDir::Up),
+                    VK_DOWN => Some(handover::StepDir::Down),
+                    _ => None,
+                };
+                if let Some(dir) = dir {
+                    step_file(dir);
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = content_point(lparam);
@@ -1438,24 +1504,44 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         }
                         LRESULT(key.is_some() as isize)
                     }
-                    // Only a known Fill/Fit choice or page-wheel switch is taken. A Fill/Fit
-                    // choice applies from the next file handed over; the wheel switch at once,
-                    // as it moves nothing on screen.
+                    // Known view/window settings pushed by the Helper apply live (pinned windows
+                    // keep their Fill/Fit choice when another Preview toggles F).
                     Some((VIEW, Some(data))) => match data.to_str().and_then(handover::parse_push) {
                         Some(pushed) => {
+                            let mut repaint = false;
+                            let mut set_top: Option<bool> = None;
                             STATE.with(|s| {
                                 if let Some(v) = s.borrow_mut().as_mut() {
                                     match pushed {
-                                        handover::Pushed::View(key, mode) => v.settings.set_view_mode(key, mode),
+                                        handover::Pushed::View(key, mode) => {
+                                            v.settings.set_view_mode(key, mode);
+                                            if !v.shown.pinned() && v.shown.preview().document().view_key() == Some(key) {
+                                                v.shown.preview_mut().set_mode(mode);
+                                                repaint = true;
+                                            }
+                                        }
                                         handover::Pushed::PageWheel(key, on) => {
                                             v.settings.set_wheel_turns_pages(key, on);
                                             if v.shown.preview().document().view_key() == Some(key) {
                                                 v.shown.preview_mut().set_page_wheel(on);
                                             }
                                         }
+                                        handover::Pushed::AlwaysOnTop(on) => {
+                                            v.settings.always_on_top = on;
+                                            set_top = Some(on);
+                                        }
+                                        handover::Pushed::CloseOnBlur(on) => {
+                                            v.settings.close_on_blur = on;
+                                        }
                                     }
                                 }
                             });
+                            if let Some(on) = set_top {
+                                apply_topmost(hwnd, on || hosted(), false);
+                            }
+                            if repaint {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                             LRESULT(1)
                         }
                         None => LRESULT(0),
@@ -1496,10 +1582,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 reload(hwnd);
                 LRESULT(0)
             }
-            // A pinned window sits beside the user's work: when they leave it, hand its pages
-            // back to Windows. They come back as it is scrolled.
+            // A pinned window trims pages when inactive; a live Preview closes when
+            // `close_on_blur` is enabled and focus moves outside this process.
             WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.trims_when_inactive())) {
+                let (trim, close) = STATE.with(|s| {
+                    s.borrow().as_ref().map_or((false, false), |v| {
+                        let close = !hosted() && !v.bench && !v.hidden && !v.shown.pinned() && v.settings.close_on_blur;
+                        (v.shown.trims_when_inactive(), close)
+                    })
+                });
+                if close {
+                    let next = HWND(lparam.0 as *mut _);
+                    let mut next_pid = 0u32;
+                    if !next.0.is_null() {
+                        GetWindowThreadProcessId(next, Some(&mut next_pid));
+                    }
+                    if next_pid != std::process::id() {
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                } else if trim {
                     let _ = EmptyWorkingSet(GetCurrentProcess());
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

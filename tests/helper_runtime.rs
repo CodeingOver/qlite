@@ -56,6 +56,10 @@ enum Call {
     /// A Fill/Fit choice sent to the open Previews.
     PushView(&'static str, qlite::documents::ViewMode),
     PushPageWheel(&'static str, bool),
+    TrayIcon(bool),
+    PushAlwaysOnTop(bool),
+    PushCloseOnBlur(bool),
+    Step(qlite::handover::StepDir),
 }
 
 /// One recorded wait: how far off its deadline was, and whether it listened for ready.
@@ -134,6 +138,10 @@ impl Shell for Fake {
     fn watch_clicks(&mut self, on: bool) {
         self.clicks.push(on);
     }
+    fn step_selection(&mut self, dir: qlite::handover::StepDir) -> Option<Selection> {
+        self.calls.push(Call::Step(dir));
+        Some(self.selection.clone())
+    }
 }
 
 impl ViewerProcess for Fake {
@@ -192,6 +200,12 @@ impl Tray for Fake {
     fn push_page_wheel(&mut self, key: &'static str, on: bool) {
         self.calls.push(Call::PushPageWheel(key, on));
     }
+    fn push_always_on_top(&mut self, on: bool) {
+        self.calls.push(Call::PushAlwaysOnTop(on));
+    }
+    fn push_close_on_blur(&mut self, on: bool) {
+        self.calls.push(Call::PushCloseOnBlur(on));
+    }
     fn exit(&mut self) {}
 }
 
@@ -207,6 +221,9 @@ impl Apply for Fake {
     }
     fn show_theme(&mut self, choice: qlite::documents::theme::Choice) {
         self.calls.push(Call::Theme(choice));
+    }
+    fn set_tray_icon(&mut self, on: bool) {
+        self.calls.push(Call::TrayIcon(on));
     }
 }
 
@@ -569,4 +586,38 @@ fn a_settings_reload_reaches_only_the_ports_for_what_changed() {
     rt.handle(Event::SettingsLoaded(loaded));
     let key = qlite::hotkey::Hotkey::parse("ctrl+space").unwrap();
     assert_eq!(rt.ports().calls, vec![Call::Keys(keys), Call::PreviewKey(key), Call::Theme(Choice::Dark)]);
+}
+
+#[test]
+fn window_and_tray_settings_push_and_focus_loss_and_step_work() {
+    use qlite::handover::StepDir;
+    use qlite::settings::Settings;
+    let mut rt = Runtime::new(Fake::new(Viewer::Open, vec![]));
+    // Open a.pdf first.
+    rt.ports_mut().selection = Selection::One(file("a.pdf"));
+    rt.handle(Event::Key(Key::Space));
+    rt.ports_mut().calls.clear();
+
+    // FocusLost does nothing when close_on_blur is false (default).
+    rt.handle(Event::FocusLost);
+    assert!(rt.ports().calls.is_empty(), "{:?}", rt.ports().calls);
+
+    // Enable close_on_blur, disable tray_icon and always_on_top.
+    let loaded = Settings::parse("[view]\ntray_icon = false\nalways_on_top = false\nclose_on_blur = true\n");
+    rt.handle(Event::SettingsLoaded(loaded));
+    assert_eq!(
+        rt.ports().calls,
+        vec![Call::TrayIcon(false), Call::PushAlwaysOnTop(false), Call::PushCloseOnBlur(true)]
+    );
+    rt.ports_mut().calls.clear();
+
+    // StepFile asks the shell to step and hands over the new file.
+    rt.ports_mut().selection = Selection::One(file("b.pdf"));
+    rt.handle(Event::StepFile(StepDir::Right));
+    assert_eq!(rt.ports().calls, vec![Call::Step(StepDir::Right), Call::HandOver(file("b.pdf"))]);
+    rt.ports_mut().calls.clear();
+
+    // FocusLost closes the live Preview when close_on_blur is true.
+    rt.handle(Event::FocusLost);
+    assert_eq!(rt.ports().calls, vec![Call::Close]);
 }

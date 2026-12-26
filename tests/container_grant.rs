@@ -152,3 +152,40 @@ fn the_given_list_is_bounded_and_newest_last() {
     assert!(g.contains(r"C:\f\1.txt"));
     assert!(!g.contains(r"C:\f\2.txt"));
 }
+
+#[test]
+fn a_folder_anchor_grants_strict_subfolders_and_refuses_traversal() {
+    let root = dir(r"D:\Codec");
+    assert_eq!(
+        grant(FileKind::Folder, r"D:\Codec\ATTVBMTT", root, false),
+        Grant::OpenSubfolder {
+            root: PathBuf::from(r"D:\Codec"),
+            path: PathBuf::from(r"D:\Codec\ATTVBMTT"),
+        }
+    );
+    assert_eq!(
+        grant(FileKind::Folder, r"d:/codec/ATTVBMTT/sub/", root, false),
+        Grant::OpenSubfolder {
+            root: PathBuf::from(r"D:\Codec"),
+            path: PathBuf::from(r"D:\Codec\ATTVBMTT\sub"),
+        }
+    );
+    for bad in [
+        r"D:\Codec\..\Secret",
+        r"D:\Codec\.\sub",
+        r"D:\CodecOther\sub",
+        r"D:\Other",
+        r"C:\Codec\sub",
+        r"D:\Codec\sub:stream",
+    ] {
+        assert_eq!(grant(FileKind::Folder, bad, root, false), Grant::Refuse(Refusal::OtherFolder), "{bad}");
+    }
+    // A file anchor never grants subfolders.
+    assert_eq!(
+        grant(FileKind::Folder, r"D:\Codec\ATTVBMTT\sub", file(r"D:\Codec\readme.txt"), false),
+        Grant::Refuse(Refusal::OtherFolder)
+    );
+    // Viewer picks the ancestor folder handle for nested subfolder requests.
+    let given = [Path::new(r"D:\Codec")];
+    assert_eq!(anchor_for(&given, FileKind::Folder, Path::new(r"D:\Codec\ATTVBMTT\sub")), Some(0));
+}

@@ -81,4 +81,18 @@ fn every_pushed_view_setting_survives_the_trip() {
 #[test]
 fn a_viewer_never_saves_a_page_wheel_switch() {
     assert_eq!(parse_save("wheel:pdf=true"), None);
+    assert_eq!(parse_save("ontop:false"), None);
+    assert_eq!(parse_save("blur:true"), None);
+}
+
+#[test]
+fn always_on_top_and_close_on_blur_push_round_trip() {
+    use qlite::handover::{parse_push, push_message, Pushed};
+    for on in [true, false] {
+        assert_eq!(parse_push(&push_message(Pushed::AlwaysOnTop(on))), Some(Pushed::AlwaysOnTop(on)));
+        assert_eq!(parse_push(&push_message(Pushed::CloseOnBlur(on))), Some(Pushed::CloseOnBlur(on)));
+    }
+    for bad in ["ontop:yes", "blur:1", "ontop:", "blur"] {
+        assert_eq!(parse_push(bad), None, "{bad:?}");
+    }
 }

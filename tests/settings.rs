@@ -496,6 +496,9 @@ fn every_setting_round_trips_through_its_edit() {
     s.container_only = true;
     s.shield = true;
     s.thumbnails = false;
+    s.tray_icon = false;
+    s.always_on_top = false;
+    s.close_on_blur = true;
     s.update_check = false;
     s.update_channel = qlite::update::Channel::Test;
     s.window = Some(LEFT);
@@ -894,4 +897,33 @@ fn the_wheel_turns_pages_only_where_switched_on() {
     b.set_wheel_turns_pages("pdf", false);
     b.set_wheel_turns_pages("tiff", false);
     assert_eq!(b, Settings::default());
+}
+
+#[test]
+fn window_and_tray_flags_default_parse_and_round_trip() {
+    let d = Settings::parse(DEFAULT_FILE);
+    assert!(d.problems.is_empty(), "{:?}", d.problems);
+    assert!(d.settings.tray_icon);
+    assert!(d.settings.always_on_top);
+    assert!(!d.settings.close_on_blur);
+
+    let custom = Settings {
+        tray_icon: false,
+        always_on_top: false,
+        close_on_blur: true,
+        ..Settings::default()
+    };
+    let saved = rewrite(DEFAULT_FILE, &custom);
+    let loaded = Settings::parse(&saved);
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    assert_eq!(loaded.settings.tray_icon, false);
+    assert_eq!(loaded.settings.always_on_top, false);
+    assert_eq!(loaded.settings.close_on_blur, true);
+    assert_eq!(saved.lines().count(), DEFAULT_FILE.lines().count(), "edited in place");
+
+    let bad = Settings::parse("[view]\ntray_icon = maybe\nalways_on_top = 1\nclose_on_blur = nope\n");
+    assert_eq!(bad.problems.len(), 3, "{:?}", bad.problems);
+    assert!(bad.settings.tray_icon);
+    assert!(bad.settings.always_on_top);
+    assert!(!bad.settings.close_on_blur);
 }

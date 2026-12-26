@@ -271,6 +271,10 @@ pub enum Event {
     /// An app sent this on QuickLook's pipe ([`crate::quicklook_pipe`], `[apps] quicklook_apps`):
     /// Toggle is that app's Space, Switch its selection moving.
     Pipe(PipeMessage),
+    /// Foreground switched away from both the Preview and any supported file manager.
+    FocusLost,
+    /// Focused Preview asked to step the file manager's selection via arrow keys.
+    StepFile(crate::handover::StepDir),
 }
 
 /// What [`Action::RaisePinned`] found among the pinned windows.
@@ -299,6 +303,15 @@ fn applied(before: &Settings, after: &Settings) -> Vec<Action> {
     }
     if before.theme != after.theme {
         actions.push(Action::ShowTheme(after.theme));
+    }
+    if before.tray_icon != after.tray_icon {
+        actions.push(Action::SetTrayIcon(after.tray_icon));
+    }
+    if before.always_on_top != after.always_on_top {
+        actions.push(Action::PushAlwaysOnTop(after.always_on_top));
+    }
+    if before.close_on_blur != after.close_on_blur {
+        actions.push(Action::PushCloseOnBlur(after.close_on_blur));
     }
     for &(key, _) in VIEWS {
         let mode = after.view_mode(key);
@@ -429,6 +442,15 @@ pub enum Action {
     /// Tell every open Preview (pinned ones too) that the wheel now turns whole pages, or no
     /// longer does, for this key from [`PAGE_WHEELS`].
     PushPageWheel(&'static str, bool),
+    /// Show or hide the system tray icon.
+    SetTrayIcon(bool),
+    /// Tell every open Preview whether it stays always on top.
+    PushAlwaysOnTop(bool),
+    /// Tell every open Preview whether clicking outside closes it.
+    PushCloseOnBlur(bool),
+    /// Ask the shell to move selection in the last active file manager, reporting
+    /// [`Event::Selected`] if it gave a path.
+    StepSelection(crate::handover::StepDir),
     /// Remove the tray icon and stop the Helper.
     Exit,
     /// If a pinned window shows this file, bring it to the front; report
@@ -596,6 +618,25 @@ impl Helper {
                         vec![Action::Show(path)]
                     }
                     None => vec![],
+                }
+            }
+            Event::FocusLost => {
+                if self.settings.close_on_blur {
+                    self.settling = None;
+                    self.failed = None;
+                    self.close()
+                } else {
+                    vec![]
+                }
+            }
+            Event::StepFile(dir) => {
+                if !self.paused && self.shown.is_some() {
+                    self.settling = None;
+                    self.asked_by = Some(Key::Arrow);
+                    self.recheck = false;
+                    vec![Action::StepSelection(dir)]
+                } else {
+                    vec![]
                 }
             }
         }

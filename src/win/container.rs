@@ -723,10 +723,36 @@ fn decide(kind: FileKind, r: &FileRequest, anchor: Option<&(File, PathBuf)>) -> 
 fn carry_out(granted: Grant) -> Option<File> {
     match granted {
         Grant::Open(path) => open_shared(&path).ok(),
+        Grant::OpenSubfolder { root, path } => open_subfolder(&root, &path),
         Grant::OpenBeside(path) => open_beside(&path),
         Grant::Picture { from, link } => open_picture(&from, &link),
         Grant::AskUser { .. } | Grant::Refuse(_) => None,
     }
+}
+
+/// Opens a subfolder strictly inside `root`, refusing symbolic links, junctions, non-folders,
+/// and any path whose resolved final location escapes `root`.
+fn open_subfolder(root: &Path, path: &Path) -> Option<File> {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | 0x0200_0000)
+        .open(path)
+        .ok()?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+    unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
+    if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return None;
+    }
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+        return None;
+    }
+    let real = final_path(&file)?;
+    grant::descendant_rel(&root.to_string_lossy(), &real.to_string_lossy())?;
+    Some(file)
 }
 
 /// The picture `link` in document `from` points to, by the link rules, if it still is one.
@@ -1200,11 +1226,14 @@ impl Iterator for Listing {
                 continue;
             }
             let is_dir = info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            const NAME_SURROGATE: u32 = 0x2000_0000;
+            // For reparse points, FILE_FULL_DIR_INFO.EaSize holds the reparse tag.
+            let is_link = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && info.EaSize & NAME_SURROGATE != 0;
             // 100 ns ticks since 1601.
             let since_1970 = u64::try_from(info.LastWriteTime).ok().and_then(|t| t.checked_sub(116_444_736_000_000_000));
             let modified = since_1970.and_then(|t| std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(t.saturating_mul(100))));
             let size = if is_dir { 0 } else { u64::try_from(info.EndOfFile).unwrap_or(0) };
-            return Some(FolderEntry { name, is_dir, size: Some(size), modified });
+            return Some(FolderEntry { name, is_dir, is_link, size: Some(size), modified });
         }
     }
 }

@@ -62,6 +62,10 @@ pub trait Shell {
     ///
     /// [`Key::Click`]: super::Key::Click
     fn watch_clicks(&mut self, on: bool);
+    /// Moves selection in the last active file manager while the Preview has focus.
+    fn step_selection(&mut self, _dir: crate::handover::StepDir) -> Option<Selection> {
+        None
+    }
 }
 
 /// Whether the Preview took a file or a close.
@@ -106,6 +110,10 @@ pub trait Tray {
     fn push_view(&mut self, key: &'static str, mode: ViewMode);
     /// Tells every open Preview that page-at-a-time wheel is on or off for `key`.
     fn push_page_wheel(&mut self, key: &'static str, on: bool);
+    /// Tells every open Preview whether it stays always on top.
+    fn push_always_on_top(&mut self, _on: bool) {}
+    /// Tells every open Preview whether clicking outside closes it.
+    fn push_close_on_blur(&mut self, _on: bool) {}
     /// Removes the icon and stops the Helper.
     fn exit(&mut self);
 }
@@ -121,6 +129,8 @@ pub trait Apply {
     fn set_debug(&mut self, on: bool);
     /// Marks the theme choice in the tray menu and tells the open Previews, saving nothing.
     fn show_theme(&mut self, choice: Choice);
+    /// Shows or hides the system tray icon.
+    fn set_tray_icon(&mut self, _on: bool) {}
 }
 
 /// What the runtime reports to the debug log. Built only while [`Log::debug_on`] says so.
@@ -262,6 +272,14 @@ impl<P: Ports> Runtime<P> {
             Action::ShowTheme(choice) => self.ports.show_theme(choice),
             Action::PushView(key, mode) => self.ports.push_view(key, mode),
             Action::PushPageWheel(key, on) => self.ports.push_page_wheel(key, on),
+            Action::SetTrayIcon(on) => self.ports.set_tray_icon(on),
+            Action::PushAlwaysOnTop(on) => self.ports.push_always_on_top(on),
+            Action::PushCloseOnBlur(on) => self.ports.push_close_on_blur(on),
+            Action::StepSelection(dir) => {
+                if let Some(sel) = self.ports.step_selection(dir) {
+                    return Some(Event::Selected(sel));
+                }
+            }
             Action::Exit => self.ports.exit(),
             Action::RaisePinned(path) => return Some(Event::PinnedChecked(self.ports.raise_pinned(&path))),
             Action::Forget => self.ports.forget(),

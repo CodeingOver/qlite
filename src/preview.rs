@@ -617,9 +617,19 @@ impl Preview {
             && !self.on_text(x, y, measure)
     }
 
+    /// The content is bigger than the window horizontally.
+    pub fn can_scroll_x(&self) -> bool {
+        self.extent.width > self.vp.width
+    }
+
+    /// The content is bigger than the window vertically.
+    pub fn can_scroll_y(&self) -> bool {
+        self.extent.height > self.vp.height
+    }
+
     /// The content is bigger than the window, one way or the other.
     fn can_pan(&self) -> bool {
-        self.extent.width > self.vp.width || self.extent.height > self.vp.height
+        self.can_scroll_x() || self.can_scroll_y()
     }
 
     /// True if window point (`x`, `y`) is on a line of selectable text.

@@ -141,10 +141,56 @@ pub const THEME: usize = 0x716c_7468; // "qlth"
 pub const PREVIEW_KEY_CHANGED: usize = 0x716c_706b; // "qlpk"
 
 /// Helper -> every Preview: a Fill/Fit choice changed (F in another Preview, or the settings
-/// window), or a `[wheel_turns_pages]` switch did (the settings window); the data is a
-/// [`push_message`]. A Preview keeps the settings it read at start and takes this instead of
-/// reading the file again on each hand-over.
+/// window), a `[wheel_turns_pages]` switch did, or always-on-top / close-on-blur changed; the
+/// data is a [`push_message`]. A Preview keeps the settings it read at start and takes this
+/// instead of reading the file again on each hand-over.
 pub const VIEW: usize = 0x716c_7677; // "qlvw"
+
+/// Second qlite.exe -> Helper: user launched qlite.exe while the Helper is already running, so
+/// open the Settings window (lets users reopen Settings when the tray icon is hidden).
+pub const OPEN_SETTINGS: usize = 0x716c_6f73; // "qlos"
+
+/// Viewer -> Helper: move Explorer's selection while the Preview window has focus (data is
+/// [`step_message`]: `"up"`, `"down"`, `"left"` or `"right"`).
+pub const STEP_FILE: usize = 0x716c_7366; // "qlsf"
+
+/// Direction for [`STEP_FILE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl StepDir {
+    pub fn name(self) -> &'static str {
+        match self {
+            StepDir::Up => "up",
+            StepDir::Down => "down",
+            StepDir::Left => "left",
+            StepDir::Right => "right",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "up" => Some(StepDir::Up),
+            "down" => Some(StepDir::Down),
+            "left" => Some(StepDir::Left),
+            "right" => Some(StepDir::Right),
+            _ => None,
+        }
+    }
+}
+
+pub fn step_message(dir: StepDir) -> &'static str {
+    dir.name()
+}
+
+pub fn parse_step(data: &str) -> Option<StepDir> {
+    StepDir::from_name(data)
+}
 
 /// Viewer -> Helper: make a [`Change`] in the settings file ([`save_message`]). The Helper
 /// writes qlite's own changes: a sandboxed Viewer can't write the file. The settings window
@@ -536,6 +582,10 @@ pub enum Pushed {
     View(&'static str, ViewMode),
     /// Whether the wheel turns whole pages for a key from [`PAGE_WHEELS`].
     PageWheel(&'static str, bool),
+    /// Whether Preview windows stay always on top.
+    AlwaysOnTop(bool),
+    /// Whether the live Preview closes when clicking outside it.
+    CloseOnBlur(bool),
 }
 
 /// The data of a [`VIEW`] message.
@@ -543,12 +593,14 @@ pub fn push_message(pushed: Pushed) -> String {
     match pushed {
         Pushed::View(key, mode) => format!("view:{key}={}", mode.name()),
         Pushed::PageWheel(key, on) => format!("wheel:{key}={on}"),
+        Pushed::AlwaysOnTop(on) => format!("ontop:{on}"),
+        Pushed::CloseOnBlur(on) => format!("blur:{on}"),
     }
 }
 
-/// What a [`VIEW`] message says: a known Fill/Fit choice or page-wheel switch, else `None`.
-/// Only a Preview takes these: a page-wheel switch is never a [`SAVE_SETTING`] a Viewer may ask
-/// for (see [`parse_save`]).
+/// What a [`VIEW`] message says: a known Fill/Fit choice, page-wheel switch, always-on-top, or
+/// close-on-blur flag, else `None`. Only a Preview takes these: none of these except `view` is
+/// ever a [`SAVE_SETTING`] a Viewer may ask for (see [`parse_save`]).
 pub fn parse_push(data: &str) -> Option<Pushed> {
     match data.split_once(':')? {
         ("view", view) => parse_view(view).map(|(key, mode)| Pushed::View(key, mode)),
@@ -557,6 +609,8 @@ pub fn parse_push(data: &str) -> Option<Pushed> {
             let &key = PAGE_WHEELS.iter().find(|k| **k == key)?;
             Some(Pushed::PageWheel(key, crate::settings::parse_bool(on)?))
         }
+        ("ontop", on) => Some(Pushed::AlwaysOnTop(crate::settings::parse_bool(on)?)),
+        ("blur", on) => Some(Pushed::CloseOnBlur(crate::settings::parse_bool(on)?)),
         _ => None,
     }
 }

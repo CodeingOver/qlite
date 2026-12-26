@@ -145,7 +145,7 @@ pub fn our_pinned_windows() -> Vec<HWND> {
 }
 
 /// Whether the process that owns `hwnd` runs this same qlite.exe.
-fn runs_our_exe(hwnd: HWND) -> bool {
+pub(super) fn runs_our_exe(hwnd: HWND) -> bool {
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));

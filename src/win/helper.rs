@@ -68,11 +68,32 @@ static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_KEY: AtomicU32 = AtomicU32::new(vk_space_packed());
 /// `[apps] space_to_app`: plain Space also reaches File Pilot and One Commander.
 static SPACE_TO_APP: AtomicBool = AtomicBool::new(false);
+/// `[view] close_on_blur`: dismiss live Preview when focus switches to another app.
+static CLOSE_ON_BLUR: AtomicBool = AtomicBool::new(false);
+/// Last active file manager window and focused control (for stepping files while Preview has focus).
+static LAST_SOURCE_FG: AtomicIsize = AtomicIsize::new(0);
+static LAST_SOURCE_FOCUS: AtomicIsize = AtomicIsize::new(0);
 /// Posted to [`PIN_WINDOW`]: WPARAM 1 hooks the mouse, 0 unhooks it.
 const WM_WATCH_CLICKS: u32 = WM_APP + 2;
 
 const fn vk_space_packed() -> u32 {
     qlite::hotkey::vk::SPACE as u32
+}
+
+/// Helper monotonic tick in ms (plus 1, so 0 means never) for rate-limiting IPC requests.
+fn now_tick_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Returns true and records `now` if at least `gap_ms` passed since `slot`'s last accept.
+fn rate_allow(slot: &AtomicU64, gap_ms: u64) -> bool {
+    let now = now_tick_ms();
+    let last = slot.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < gap_ms {
+        return false;
+    }
+    slot.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// The `[keys]` and `[apps]` values the hook and the shell side go by.
@@ -240,6 +261,13 @@ pub fn run() {
     if already_running {
         if restarted {
             debug::emit(|| DebugEvent::RestartGaveUp);
+        } else if !args.iter().any(|a| a == "--helper") {
+            if let Some(helper) = win_instance::helper_window() {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                win_instance::send(helper, qlite::handover::OPEN_SETTINGS, None);
+            }
         }
         return;
     }
@@ -257,15 +285,15 @@ pub fn run() {
     let _ = super::copy_out::plausible_roots();
     let (tx, rx) = mpsc::channel::<Event>();
     let _ = TX.set(tx);
-    // The icon exists before the worker starts, so even a notice at start has somewhere to go.
-    tray::create(post);
+
+    // Settings are read before creating the tray icon so tray_icon = false never flashes it.
+    let loaded = super::load_settings();
+    CLOSE_ON_BLUR.store(loaded.settings.close_on_blur, Ordering::Relaxed);
+    tray::create(post, loaded.settings.tray_icon);
 
     // Debug mode: the Helper's own numbers once a minute (its 5 MB idle budget).
     debug::heartbeat(Duration::from_secs(60));
 
-    // Settings are read at start, and again when the settings window saves (a Viewer reads
-    // its own on open). The key is needed before the hook goes in.
-    let loaded = super::load_settings();
     set_sandbox(&loaded.settings);
     super::container::set_trusted(loaded.settings.trusted_servers.clone());
     // Older versions left the log folder writable at low integrity; one check once it isn't.
@@ -341,6 +369,16 @@ pub fn run() {
 
 extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
     check_elevated(hwnd);
+    if CLOSE_ON_BLUR.load(Ordering::Relaxed) && !hwnd.0.is_null() {
+        let is_browser = file_managers::manager(hwnd, &file_managers::class_of(hwnd)).is_some();
+        if !is_browser && !win_instance::runs_our_exe(hwnd) {
+            let owned_by_viewer = win_instance::our_viewer_window()
+                .is_some_and(|v| v == hwnd || unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default() == v);
+            if !owned_by_viewer {
+                post(Event::FocusLost);
+            }
+        }
+    }
 }
 
 /// Tells the worker if `fg` is a switched-on file manager (not Explorer and the rest, which
@@ -412,6 +450,27 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 reload_settings();
                 true
             }
+            // User ran qlite.exe again while the Helper is running (reopens Settings even when
+            // the tray icon is hidden). Rate-limited so a stray sender cannot spam it.
+            Some(Request::OpenSettings) => {
+                static LAST_OPEN_SETTINGS: AtomicU64 = AtomicU64::new(0);
+                if rate_allow(&LAST_OPEN_SETTINGS, 2000) {
+                    post(Event::Tray(TrayCommand::OpenSettings));
+                }
+                true
+            }
+            // Focused Preview asked to move the file manager's selection via arrow keys.
+            // Accepted only while our own Preview window holds the foreground.
+            Some(Request::StepFile(dir)) => {
+                static LAST_STEP_MS: AtomicU64 = AtomicU64::new(0);
+                let fg = unsafe { GetForegroundWindow() };
+                if win_instance::our_viewer_window().is_some_and(|v| v == fg) && rate_allow(&LAST_STEP_MS, 30) {
+                    post(Event::StepFile(dir));
+                    true
+                } else {
+                    false
+                }
+            }
             // "Copy to..." in an archive's listing: only its spelling is checked here (no file
             // is touched); the worker does the rest and answers the Viewer when it is done or
             // refused.
@@ -470,7 +529,8 @@ extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
             let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let under = WindowFromPoint(m.pt);
             if !under.0.is_null() {
-                let (focus, fg, focused) = file_managers::focus(GetAncestor(under, GA_ROOT), under);
+                let root = GetAncestor(under, GA_ROOT);
+                let (focus, fg, focused) = file_managers::focus(root, under);
                 let mods = modifiers();
                 let check = hook_check(Key::Click, mods, focus);
                 debug::emit_later(|| DebugEvent::Key {
@@ -479,6 +539,8 @@ extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
                     focus: Some(KeyFocus { check, foreground: &fg, focus: &focused, modifier: mods.any() }),
                 });
                 if check == HookCheck::Wanted {
+                    LAST_SOURCE_FG.store(root.0 as isize, Ordering::Relaxed);
+                    LAST_SOURCE_FOCUS.store(under.0 as isize, Ordering::Relaxed);
                     post(Event::Key(Key::Click));
                 }
             }
@@ -738,6 +800,70 @@ impl Shell for Win32 {
             }
         }
     }
+
+    fn step_selection(&mut self, dir: qlite::handover::StepDir) -> Option<Selection> {
+        unsafe { step_selection(dir) }
+    }
+}
+
+/// Moves the selection in the last active Explorer window via `IFolderView2` without stealing
+/// focus from the Preview window. Falls back to arrow messages for file dialogs / Everything.
+unsafe fn step_selection(dir: qlite::handover::StepDir) -> Option<Selection> {
+    use qlite::handover::StepDir;
+    let fg = HWND(LAST_SOURCE_FG.load(Ordering::Relaxed) as *mut _);
+    let focus = HWND(LAST_SOURCE_FOCUS.load(Ordering::Relaxed) as *mut _);
+    if fg.0.is_null() || focus.0.is_null() || !IsWindow(fg).as_bool() || !IsWindow(focus).as_bool() {
+        return None;
+    }
+    let manager = file_managers::manager(fg, &file_managers::class_of(fg))?;
+    if file_managers::elevated_beyond_us(fg) {
+        return None;
+    }
+    if spec(manager).read == Read::Shell {
+        let from_browser = LAST_BROWSER.with(|l| {
+            let disp = l.borrow().clone()?;
+            let sp: IServiceProvider = disp.cast().ok()?;
+            let sb: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).ok()?;
+            let sv = sb.QueryActiveShellView().ok()?;
+            let view_hwnd = sv.GetWindow().ok()?;
+            if view_hwnd != focus && !IsChild(view_hwnd, focus).as_bool() {
+                return None;
+            }
+            let fv: IFolderView2 = sv.cast().ok()?;
+            let count = fv.ItemCount(SVGIO_ALLVIEW).ok()?;
+            if count <= 0 {
+                return None;
+            }
+            let cur = fv.GetFocusedItem().ok().or_else(|| fv.GetSelectedItem(0).ok()).unwrap_or(0).clamp(0, count - 1);
+            let next = match dir {
+                StepDir::Left | StepDir::Up => cur.saturating_sub(1),
+                StepDir::Right | StepDir::Down => (cur + 1).min(count - 1),
+            };
+            if next == cur {
+                return Some(Selection::Nothing);
+            }
+            let flags = (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
+            fv.SelectItem(next, flags).ok()?;
+            let item: IShellItem = fv.GetItem(next).ok()?;
+            Some(file_path(&item).map_or(Selection::Nothing, Selection::One))
+        });
+        return from_browser.filter(|sel| matches!(sel, Selection::One(_)));
+    }
+    let vk = match dir {
+        StepDir::Up => VK_UP,
+        StepDir::Down => VK_DOWN,
+        StepDir::Left => VK_LEFT,
+        StepDir::Right => VK_RIGHT,
+    };
+    let _ = PostMessageW(focus, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
+    let _ = PostMessageW(focus, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(1 << 30 | 1 << 31));
+    std::thread::sleep(Duration::from_millis(35));
+    let sel = match spec(manager).read {
+        Read::FileDialog => dialog_selection(fg, focus),
+        Read::WindowText => file_managers::window_text_selection(fg, PIN_WINDOW.get().map(|&o| HWND(o as *mut _))),
+        _ => Selection::Unknown,
+    };
+    matches!(sel, Selection::One(_)).then_some(sel)
 }
 
 /// The text of the user's settings file and of the administrator's (if any), for a Viewer in
@@ -988,6 +1114,13 @@ impl Tray for Win32 {
     fn push_page_wheel(&mut self, key: &'static str, on: bool) {
         push(qlite::handover::Pushed::PageWheel(key, on));
     }
+    fn push_always_on_top(&mut self, on: bool) {
+        push(qlite::handover::Pushed::AlwaysOnTop(on));
+    }
+    fn push_close_on_blur(&mut self, on: bool) {
+        CLOSE_ON_BLUR.store(on, Ordering::Relaxed);
+        push(qlite::handover::Pushed::CloseOnBlur(on));
+    }
     fn set_theme(&mut self, choice: Choice) {
         // The administrator's theme stays.
         if super::locked_keys().contains(&("view", "theme")) {
@@ -1038,6 +1171,9 @@ impl Apply for Win32 {
         for hwnd in open_previews() {
             win_instance::send(hwnd, THEME, Some(name));
         }
+    }
+    fn set_tray_icon(&mut self, on: bool) {
+        tray::set_visible(on);
     }
 }
 
@@ -1104,8 +1240,8 @@ extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESU
                 .map(|key| (key, key_modifiers(k)))
             };
             if let Some((key, mods)) = key {
-                if let Some((fg, focused)) = focus_hwnds() {
-                    let (focus, fg, focused) = file_managers::focus(fg, focused);
+                if let Some((fg_hwnd, focused_hwnd)) = focus_hwnds() {
+                    let (focus, fg, focused) = file_managers::focus(fg_hwnd, focused_hwnd);
                     let check = hook_check(key, mods, focus);
                     debug::emit_later(|| DebugEvent::Key {
                         key,
@@ -1113,6 +1249,8 @@ extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESU
                         focus: Some(KeyFocus { check, foreground: &fg, focus: &focused, modifier: mods.any() }),
                     });
                     if check == HookCheck::Wanted {
+                        LAST_SOURCE_FG.store(fg_hwnd.0 as isize, Ordering::Relaxed);
+                        LAST_SOURCE_FOCUS.store(focused_hwnd.0 as isize, Ordering::Relaxed);
                         if key == Key::Arrow && ARROW_HELD.swap(true, Ordering::Relaxed) {
                             ARROW_REPEATED.store(true, Ordering::Relaxed);
                             post(Event::ArrowRepeat);

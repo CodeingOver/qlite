@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 use super::Event;
 use crate::handover::{
-    parse_copy_out, parse_decoder_request, parse_file_request, COPY_TEXT, parse_save, virustotal_url, CopyOutRequest, DecoderRequest,
-    FileRequest, COPY_OUT, FILE_REQUEST, LOOK_UP_HASH, PINNED, PIN_REFUSED, RELOAD_SETTINGS, RETIRED, SAVE_SETTING, SPAWN_DECODER, UNPINNED,
+    parse_copy_out, parse_decoder_request, parse_file_request, parse_save, parse_step, virustotal_url, CopyOutRequest, DecoderRequest,
+    FileRequest, StepDir, COPY_OUT, COPY_TEXT, FILE_REQUEST, LOOK_UP_HASH, OPEN_SETTINGS, PINNED, PIN_REFUSED, RELOAD_SETTINGS, RETIRED,
+    SAVE_SETTING, SPAWN_DECODER, STEP_FILE, UNPINNED,
 };
 
 /// Which of the Helper's windows the message reached.
@@ -33,6 +34,10 @@ pub enum Request {
     Event(Event),
     /// Read the settings file again. Anyone may ask: it reads only the user's own file.
     ReloadSettings,
+    /// Open the settings window (second qlite.exe launch when tray icon may be hidden).
+    OpenSettings,
+    /// Move the file manager's selection while the Preview window has focus.
+    StepFile(StepDir),
     /// Open VirusTotal's page: the Helper built the URL from a hash, nothing else.
     LookUp(String),
     /// "Copy to..." from an archive's listing. Where it may copy from is still the copy-out
@@ -67,6 +72,8 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             RETIRED => Some(Request::Event(Event::ViewerGone)),
             SAVE_SETTING => parse_save(data?).map(|c| Request::Event(Event::SaveSetting(c))),
             RELOAD_SETTINGS => Some(Request::ReloadSettings),
+            OPEN_SETTINGS => Some(Request::OpenSettings),
+            STEP_FILE => parse_step(data?).map(Request::StepFile),
             LOOK_UP_HASH => virustotal_url(data?).map(Request::LookUp),
             COPY_OUT => parse_copy_out(data?).map(Request::CopyOut),
             crate::open_file::OPEN_FILE => crate::open_file::parse(data?).map(Request::OpenFile),

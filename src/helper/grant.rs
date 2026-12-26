@@ -28,6 +28,9 @@ pub enum Grant {
     /// Open this file or folder as it is (it was given by this Helper before, or it is the
     /// anchor's own folder).
     Open(PathBuf),
+    /// Open a subfolder strictly inside the folder anchor `root`, refusing symbolic links,
+    /// junctions, and any final path that escapes `root`.
+    OpenSubfolder { root: PathBuf, path: PathBuf },
     /// Open this file beside the anchor, refusing a symbolic link or junction there.
     OpenBeside(PathBuf),
     /// Resolve `link` from the document `from` by the link rules; open it only if the target
@@ -100,11 +103,18 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
                     None => return Grant::Refuse(NoAnchor),
                 },
             };
-            // Only ever that folder, and only when it is the one asked for, by its name: the
-            // Viewer may reach it by another path (a mapped drive, say).
+            // Only ever that folder (by last name, for mapped drives), or — when the anchor
+            // itself is a previewed folder — a strict subfolder beneath it (no `..`, no links).
             let name = |p: &str| split(p).map(|(_, n)| n.to_lowercase()).filter(|n| !n.is_empty());
             match name(folder) {
                 Some(n) if name(request).as_ref() == Some(&n) => Grant::Open(PathBuf::from(folder)),
+                Some(_) if anchor.is_dir => match descendant_rel(folder, request) {
+                    Some(rel) => Grant::OpenSubfolder {
+                        root: PathBuf::from(folder),
+                        path: PathBuf::from(join(folder, &rel)),
+                    },
+                    None => Grant::Refuse(OtherFolder),
+                },
                 _ => Grant::Refuse(OtherFolder),
             }
         }
@@ -147,11 +157,35 @@ pub fn is_picture(path: &Path) -> bool {
     crate::documents::image::EXTENSIONS.contains(&ext.as_str()) || ext == "svg"
 }
 
+/// The relative backslash-joined path of `target` strictly beneath `root`, or `None` if it is
+/// not a descendant or contains traversal segments (`.`, `..`, empty, drive colon).
+pub fn descendant_rel(root: &str, target: &str) -> Option<String> {
+    let root = trim(root);
+    let target = trim(target);
+    let mut rc = root.chars();
+    let mut tc = target.chars();
+    for r in rc.by_ref() {
+        let t = tc.next()?;
+        let eq = r == t || (is_sep(r) && is_sep(t)) || r.to_lowercase().eq(t.to_lowercase());
+        if !eq {
+            return None;
+        }
+    }
+    let rest = tc.as_str();
+    let rest = if root.ends_with(is_sep) { rest } else { rest.strip_prefix(is_sep)? };
+    let parts: Vec<&str> = rest.split(is_sep).collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(':')) {
+        return None;
+    }
+    Some(parts.join("\\"))
+}
+
 /// The Viewer's side: which of its given files (`given`, newest last) to name as the anchor
 /// for request `kind` of `path`, as an index into `given`. The one the Helper's rule judges
-/// from: the file itself; for a folder, a file directly inside it; for a file, one beside it
-/// (for either kind, one beside it, else one inside it); for anything else, or when none fits (the path may reach the file another way, a mapped
-/// drive say, which the Helper sees through), the newest.
+/// from: the file itself; for a folder, a file directly inside it or an ancestor folder; for a
+/// file, one beside it (for either kind, one beside it, else one inside it); for anything else,
+/// or when none fits (the path may reach the file another way, a mapped drive say, which the
+/// Helper sees through), the newest.
 pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize> {
     let path = path.to_string_lossy();
     let texts: Vec<_> = given.iter().map(|p| p.to_string_lossy()).collect();
@@ -159,9 +193,10 @@ pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize>
     let parent = |p: &str| split(p).map(|(d, _)| d.to_string());
     let itself = newest(&|t| same(t, &path));
     let inside = || newest(&|t| parent(t).is_some_and(|d| same(&d, &path)));
+    let ancestor = || newest(&|t| descendant_rel(t, &path).is_some());
     let beside = || newest(&|t| parent(t).zip(parent(&path)).is_some_and(|(a, b)| same(&a, &b)));
     let near = match kind {
-        FileKind::Folder => inside(),
+        FileKind::Folder => inside().or_else(ancestor),
         FileKind::File => beside(),
         FileKind::Any => beside().or_else(inside),
         _ => None,

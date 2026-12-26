@@ -151,3 +151,17 @@ fn server_questions_round_trip() {
         assert_eq!(parse_servers_answer(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn open_settings_and_step_file_are_checked() {
+    use qlite::handover::{step_message, StepDir, OPEN_SETTINGS, STEP_FILE};
+    assert!(matches!(helper(OPEN_SETTINGS, None), Some(Request::OpenSettings)));
+    assert!(read(Window::DecoderBroker, OPEN_SETTINGS, None).is_none());
+    for dir in [StepDir::Up, StepDir::Down, StepDir::Left, StepDir::Right] {
+        assert!(matches!(helper(STEP_FILE, Some(step_message(dir))), Some(Request::StepFile(d)) if d == dir));
+        assert!(read(Window::DecoderBroker, STEP_FILE, Some(step_message(dir))).is_none());
+    }
+    for bad in ["", "prev", "UP", "left\n"] {
+        assert!(helper(STEP_FILE, Some(bad)).is_none(), "{bad:?}");
+    }
+}
