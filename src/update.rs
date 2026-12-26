@@ -14,18 +14,18 @@ use std::{
 pub mod run;
 
 /// Where `releases/latest` redirects to the newest published release.
-pub const LATEST_URL: &str = "https://github.com/DavidMoffatt-web/qlite/releases/latest";
+pub const LATEST_URL: &str = "https://github.com/CodeingOver/qlite/releases/latest";
 /// The releases feed: the newest releases, pre-releases included (unlike `releases/latest`),
 /// newest first. A plain github.com page like `releases/latest`, so not under the API's
 /// per-address limit that shared hosts run into. Read only for the Beta and Test channels.
-pub const FEED_URL: &str = "https://github.com/DavidMoffatt-web/qlite/releases.atom";
+pub const FEED_URL: &str = "https://github.com/CodeingOver/qlite/releases.atom";
 /// The feed holds the last ten releases with their notes: well under this.
 pub const MAX_FEED: usize = 1 << 20;
 /// A new issue on the public repository, for feedback on a beta or test build.
-const NEW_ISSUE: &str = "https://github.com/DavidMoffatt-web/qlite/issues/new";
+const NEW_ISSUE: &str = "https://github.com/CodeingOver/qlite/issues/new";
 /// The licences, as shipped in the repository.
-pub const LICENCES_URL: &str = "https://github.com/DavidMoffatt-web/qlite/blob/main/THIRD-PARTY-NOTICES.txt";
-const RELEASES: &str = "/DavidMoffatt-web/qlite/releases";
+pub const LICENCES_URL: &str = "https://github.com/CodeingOver/qlite/blob/main/THIRD-PARTY-NOTICES.txt";
+const RELEASES: &str = "/CodeingOver/qlite/releases";
 
 /// The running version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -150,7 +150,7 @@ impl Version {
 
     /// The release's page, with its notes.
     pub fn release_page(self) -> String {
-        format!("https://github.com/DavidMoffatt-web/qlite/releases/tag/{}", self.tag())
+        format!("https://github.com/CodeingOver/qlite/releases/tag/{}", self.tag())
     }
 
     pub fn zip_name(self) -> String {
@@ -158,7 +158,7 @@ impl Version {
     }
 
     pub fn asset_url(self, name: &str) -> String {
-        format!("https://github.com/DavidMoffatt-web/qlite/releases/download/{}/{name}", self.tag())
+        format!("https://github.com/CodeingOver/qlite/releases/download/{}/{name}", self.tag())
     }
 }
 

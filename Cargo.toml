@@ -59,6 +59,7 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging",
   "Win32_Media_MediaFoundation",
+  "Win32_Networking_WinHttp",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Pipes",

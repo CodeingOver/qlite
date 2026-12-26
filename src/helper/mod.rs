@@ -329,7 +329,7 @@ fn applied(before: &Settings, after: &Settings) -> Vec<Action> {
 }
 
 /// Where people report problems with qlite.
-pub const ISSUES_URL: &str = "https://github.com/davidmoffatt-web/qlite/issues";
+pub const ISSUES_URL: &str = "https://github.com/CodeingOver/qlite/issues";
 
 /// The notice when an experimental file manager support is on (see `[apps]` in the settings).
 pub fn experimental_notice(apps: &[&str]) -> String {

@@ -272,7 +272,7 @@ preview = "space"
 [apps]
 # Experimental, not yet tested with these apps: Space in other file managers. Turning one on
 # also turns on debug mode (see [debug]); if something goes wrong, please open an issue at
-# https://github.com/davidmoffatt-web/qlite/issues. Applies at once from the settings
+# https://github.com/CodeingOver/qlite/issues. Applies at once from the settings
 # window, else when the Helper next starts.
 # Everything (voidtools): Space, the arrow keys and clicks in its results. Everything 1.4
 # can't tell other programs which file is selected, so there qlite asks it to copy the path,

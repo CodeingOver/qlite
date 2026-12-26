@@ -57,6 +57,7 @@ const TITLE: &str = "qlite administrator";
 const CLIENT_W: i32 = 560;
 const CLIENT_H: i32 = 680;
 
+const ID_GITHUB: i32 = 101;
 const ID_ZIP: i32 = 102;
 const ID_ROLLBACK: i32 = 103;
 const ID_LOG: i32 = 104;
@@ -232,15 +233,16 @@ unsafe fn build(main: HWND, _hinst: HINSTANCE) {
         "Installs a release for every user of this computer. Each user's qlite moves over to it by itself once their previews close; nobody has to sign out. Your own open previews close first.",
         (14, 34, 532, 52),
     );
-    add(main, btn, "Install from zip...", (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_ZIP, (14, 90, 170, 30));
-    add(main, btn, "Roll back", push, WINDOW_EX_STYLE(0), ID_ROLLBACK, (194, 90, 172, 30));
+    add(main, btn, "Update from GitHub", (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_GITHUB, (14, 90, 170, 30));
+    add(main, btn, "Install from zip...", push, WINDOW_EX_STYLE(0), ID_ZIP, (194, 90, 170, 30));
+    add(main, btn, "Roll back", push, WINDOW_EX_STYLE(0), ID_ROLLBACK, (374, 90, 172, 30));
     add(main, w!("STATIC"), "", 0, WINDOW_EX_STYLE(0), ID_USERS, (14, 128, 532, 36));
 
     heading("Every user of this computer", 176);
     add(main, btn, "Start qlite for every user when they sign in", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, WINDOW_EX_STYLE(0), ID_EVERYONE, (14, 198, 532, 22));
     add(main, btn, "Settings for everyone...", push, WINDOW_EX_STYLE(0), ID_SETTINGS, (14, 228, 190, 30));
     note(
-        "File types, file managers, the sandbox: set them for every user, or lock whole tabs. Signed-in users get the change within seconds.",
+        "File types, file managers, the sandbox, update checks: set them for every user, or lock whole tabs. Signed-in users get the change within seconds.",
         (214, 224, 332, 52),
     );
 
@@ -253,7 +255,7 @@ unsafe fn build(main: HWND, _hinst: HINSTANCE) {
         let t = wide(name);
         SendMessageW(channel, CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
     }
-    add(main, btn, "Install test zip...", push, WINDOW_EX_STYLE(0), ID_TESTUPDATE, (232, 380, 180, 30));
+    add(main, btn, "Install or update test copy", push, WINDOW_EX_STYLE(0), ID_TESTUPDATE, (232, 380, 180, 30));
     add(main, btn, "Roll back test copy", push, WINDOW_EX_STYLE(0), ID_TESTROLLBACK, (420, 380, 126, 30));
     add(main, w!("STATIC"), "Test users:", 0, WINDOW_EX_STYLE(0), -1, (14, 425, 80, 20));
     add(main, w!("EDIT"), "", ES_AUTOHSCROLL as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_TESTUSERS, (96, 421, 352, 24));
@@ -293,7 +295,9 @@ fn item(main: HWND, id: i32) -> HWND {
 fn refresh(main: HWND) {
     unsafe {
         let idle = !busy() && super::trust::elevated();
-        let _ = EnableWindow(item(main, ID_ZIP), idle);
+        for id in [ID_GITHUB, ID_ZIP] {
+            let _ = EnableWindow(item(main, id), idle);
+        }
         let _ = EnableWindow(item(main, ID_ROLLBACK), idle && has_previous());
         let _ = EnableWindow(item(main, ID_CLOSE), !busy());
         let locked = locked();
@@ -585,6 +589,7 @@ fn pick_zip(main: HWND) -> Option<PathBuf> {
 
 fn command(main: HWND, id: i32) {
     match id {
+        ID_GITHUB => start(main, AdminUpdate { zip: None, rollback: false, test: false }),
         ID_ZIP => {
             if let Some(zip) = pick_zip(main) {
                 start(main, AdminUpdate { zip: Some(zip), rollback: false, test: false });
@@ -593,11 +598,7 @@ fn command(main: HWND, id: i32) {
         ID_ROLLBACK => start(main, AdminUpdate { zip: None, rollback: true, test: false }),
         ID_EVERYONE => toggle_everyone(main),
         ID_SETTINGS => open_settings(main),
-        ID_TESTUPDATE => {
-            if let Some(zip) = pick_zip(main) {
-                start(main, AdminUpdate { zip: Some(zip), rollback: false, test: true });
-            }
-        }
+        ID_TESTUPDATE => start(main, AdminUpdate { zip: None, rollback: false, test: true }),
         ID_TESTROLLBACK => start(main, AdminUpdate { zip: None, rollback: true, test: true }),
         ID_TESTSAVE => save_test_users(main),
         ID_CLOSE if !busy() => unsafe {

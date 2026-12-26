@@ -45,7 +45,7 @@ fn versions_compare_by_number_not_by_text() {
     assert_eq!(v(0, 2, 0).zip_name(), "qlite-0.2.0-win-x64.zip");
     assert_eq!(
         v(0, 2, 0).asset_url("SHA256SUMS.txt"),
-        "https://github.com/DavidMoffatt-web/qlite/releases/download/v0.2.0/SHA256SUMS.txt"
+        "https://github.com/CodeingOver/qlite/releases/download/v0.2.0/SHA256SUMS.txt"
     );
 }
 
@@ -62,22 +62,22 @@ fn only_a_strictly_newer_release_offers_an_update() {
 
 #[test]
 fn the_tag_comes_from_the_redirect_location() {
-    let abs = "https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.0";
+    let abs = "https://github.com/CodeingOver/qlite/releases/tag/v0.2.0";
     assert_eq!(tag_from_location(abs), Some(v(0, 2, 0)));
-    assert_eq!(tag_from_location("/DavidMoffatt-web/qlite/releases/tag/v0.2.0"), Some(v(0, 2, 0)));
+    assert_eq!(tag_from_location("/CodeingOver/qlite/releases/tag/v0.2.0"), Some(v(0, 2, 0)));
     assert_eq!(tag_from_location(&format!("{abs}?expanded=true")), Some(v(0, 2, 0)));
     assert_eq!(tag_from_location(&abs.to_lowercase()), Some(v(0, 2, 0)), "GitHub's paths aren't case-sensitive");
     for bad in [
         "",
-        "https://github.com/DavidMoffatt-web/qlite/releases",
-        "https://github.com/DavidMoffatt-web/qlite/releases/tag/0.2.0",
-        "https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.0-rc1",
-        "https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.0/extra",
+        "https://github.com/CodeingOver/qlite/releases",
+        "https://github.com/CodeingOver/qlite/releases/tag/0.2.0",
+        "https://github.com/CodeingOver/qlite/releases/tag/v0.2.0-rc1",
+        "https://github.com/CodeingOver/qlite/releases/tag/v0.2.0/extra",
         "https://github.com/someone-else/qlite/releases/tag/v0.2.0",
-        "http://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.0",
-        "https://evil.example/DavidMoffatt-web/qlite/releases/tag/v0.2.0",
-        "https://github.com.evil.example/DavidMoffatt-web/qlite/releases/tag/v0.2.0",
-        "DavidMoffatt-web/qlite/releases/tag/v0.2.0",
+        "http://github.com/CodeingOver/qlite/releases/tag/v0.2.0",
+        "https://evil.example/CodeingOver/qlite/releases/tag/v0.2.0",
+        "https://github.com.evil.example/CodeingOver/qlite/releases/tag/v0.2.0",
+        "CodeingOver/qlite/releases/tag/v0.2.0",
     ] {
         assert_eq!(tag_from_location(bad), None, "{bad:?}");
     }
@@ -85,7 +85,7 @@ fn the_tag_comes_from_the_redirect_location() {
 
 #[test]
 fn redirects_are_followed_only_over_https() {
-    let from = "https://github.com/DavidMoffatt-web/qlite/releases/download/v0.2.0/x.zip";
+    let from = "https://github.com/CodeingOver/qlite/releases/download/v0.2.0/x.zip";
     assert_eq!(resolve_location(from, "https://release-assets.githubusercontent.com/a?b=c").as_deref(), Some("https://release-assets.githubusercontent.com/a?b=c"));
     assert_eq!(resolve_location(from, "/other/path?x=1").as_deref(), Some("https://github.com/other/path?x=1"));
     for bad in ["http://objects.githubusercontent.com/a", "//evil.example/a", "ftp://x/a", "relative/path", ""] {
@@ -544,7 +544,7 @@ fn the_check_right_after_an_update_still_says_it_updated() {
     // An even newer release: the update is still reported, then the offer.
     assert_eq!(
         update::checked_text(&Ok(newer), Some(from), false),
-        (format!("{updated} qlite 999.0.0 is available.\nRelease page: github.com/DavidMoffatt-web/qlite/releases/tag/v999.0.0"), false)
+        (format!("{updated} qlite 999.0.0 is available.\nRelease page: github.com/CodeingOver/qlite/releases/tag/v999.0.0"), false)
     );
     let (text, error) = update::checked_text(&Ok(newer), Some(from), true);
     assert!(text.starts_with(&format!("{updated} qlite 999.0.0 is available. Can't update here.")) && error, "{text}");
@@ -559,7 +559,7 @@ fn a_check_on_its_own_says_only_what_it_found() {
     assert_eq!(update::checked_text(&Ok(Version(0, 0, 1, None)), None, false), ("You have the latest version.".to_string(), false));
     assert_eq!(
         update::checked_text(&Ok(Version(999, 0, 0, None)), None, false),
-        ("qlite 999.0.0 is available.\nRelease page: github.com/DavidMoffatt-web/qlite/releases/tag/v999.0.0".to_string(), false)
+        ("qlite 999.0.0 is available.\nRelease page: github.com/CodeingOver/qlite/releases/tag/v999.0.0".to_string(), false)
     );
     assert_eq!(update::checked_text(&Err("offline".into()), None, false), ("Couldn't check for updates: offline".to_string(), true));
 }
@@ -643,21 +643,21 @@ fn each_channel_takes_stable_and_only_the_builds_it_asks_for() {
 /// The shape of GitHub's releases.atom, trimmed: one entry per release, newest first.
 const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="en-US">
-  <id>tag:github.com,2008:https://github.com/DavidMoffatt-web/qlite/releases</id>
-  <link type="text/html" rel="alternate" href="https://github.com/DavidMoffatt-web/qlite/releases"/>
+  <id>tag:github.com,2008:https://github.com/CodeingOver/qlite/releases</id>
+  <link type="text/html" rel="alternate" href="https://github.com/CodeingOver/qlite/releases"/>
   <entry>
     <id>tag:github.com,2008:Repository/1/v0.2.1-test.12</id>
-    <link rel="alternate" type="text/html" href="https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.1-test.12"/>
+    <link rel="alternate" type="text/html" href="https://github.com/CodeingOver/qlite/releases/tag/v0.2.1-test.12"/>
     <title>qlite v0.2.1-test.12</title>
   </entry>
   <entry>
     <id>tag:github.com,2008:Repository/1/v0.2.1-beta.2</id>
-    <link rel="alternate" type="text/html" href="https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.1-beta.2"/>
-    <content type="html">&lt;a href="https://github.com/DavidMoffatt-web/qlite/releases/tag/v9.9.9-nightly"&gt;</content>
+    <link rel="alternate" type="text/html" href="https://github.com/CodeingOver/qlite/releases/tag/v0.2.1-beta.2"/>
+    <content type="html">&lt;a href="https://github.com/CodeingOver/qlite/releases/tag/v9.9.9-nightly"&gt;</content>
   </entry>
   <entry>
     <id>tag:github.com,2008:Repository/1/v0.2.0</id>
-    <link rel="alternate" type="text/html" href="https://github.com/DavidMoffatt-web/qlite/releases/tag/v0.2.0"/>
+    <link rel="alternate" type="text/html" href="https://github.com/CodeingOver/qlite/releases/tag/v0.2.0"/>
   </entry>
   <entry>
     <link rel="alternate" type="text/html" href="https://github.com/someone-else/qlite/releases/tag/v5.0.0"/>
@@ -678,7 +678,7 @@ fn the_feed_gives_the_newest_release_each_channel_takes() {
 #[test]
 fn feedback_opens_a_new_issue_naming_this_build() {
     let url = feedback_url();
-    assert!(url.starts_with("https://github.com/DavidMoffatt-web/qlite/issues/new?title=Feedback%20on%20qlite%20"), "{url}");
+    assert!(url.starts_with("https://github.com/CodeingOver/qlite/issues/new?title=Feedback%20on%20qlite%20"), "{url}");
     assert!(url.contains(&update::CURRENT.replace('.', ".")), "{url}");
     assert!(!url.contains(' ') && !url.contains('\n'), "{url}");
 }
