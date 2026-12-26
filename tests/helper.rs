@@ -439,11 +439,29 @@ fn a_click_follows_the_selection_like_an_arrow_while_a_preview_is_open() {
     assert!(h.follows_selection());
 }
 
+fn with_close_on_blur(h: &mut Helper) {
+    let mut s = qlite::settings::Settings::default();
+    s.close_on_blur = true;
+    h.handle(Event::SettingsLoaded(qlite::settings::Loaded {
+        settings: s,
+        problems: vec![],
+        locked: vec![],
+        unknown_locks: vec![],
+    }));
+}
+
 #[test]
-fn a_click_off_any_file_closes_the_preview() {
+fn a_click_off_any_file_only_closes_when_close_on_blur_is_on() {
     let mut h = Helper::new();
     space(&mut h, Selection::One(file("a.pdf")));
-    // Empty space in the view or on the desktop, or an item with no file behind it.
+    // Default (close_on_blur = false): empty space in the view or on the desktop keeps Preview open.
+    assert_eq!(h.handle(Event::Key(Key::Click)), vec![Action::Wait(qlite::helper::SETTLE)]);
+    assert_eq!(h.handle(Event::Settled), vec![Action::ReadSelection]);
+    assert_eq!(h.handle(Event::Selected(Selection::Nothing)), vec![]);
+    assert!(h.follows_selection(), "still open and following selection");
+
+    // With close_on_blur = true: clicking empty space closes it.
+    with_close_on_blur(&mut h);
     assert_eq!(h.handle(Event::Key(Key::Click)), vec![Action::Wait(qlite::helper::SETTLE)]);
     assert_eq!(h.handle(Event::Settled), vec![Action::ReadSelection]);
     assert_eq!(h.handle(Event::Selected(Selection::Nothing)), vec![Action::Close]);
@@ -455,6 +473,7 @@ fn a_click_off_any_file_closes_the_preview() {
 fn an_arrow_after_a_click_decides_what_the_pause_means() {
     // Arrowing never closes, even onto nothing; the last input before the pause ends counts.
     let mut h = Helper::new();
+    with_close_on_blur(&mut h);
     space(&mut h, Selection::One(file("a.pdf")));
     h.handle(Event::Key(Key::Click));
     h.handle(Event::Key(Key::Arrow));
@@ -469,6 +488,7 @@ fn an_arrow_after_a_click_decides_what_the_pause_means() {
 #[test]
 fn a_click_off_a_file_leaves_pinned_previews_open() {
     let mut h = Helper::new();
+    with_close_on_blur(&mut h);
     space(&mut h, Selection::One(file("a.pdf")));
     h.handle(Event::PreviewPinned);
     space(&mut h, Selection::One(file("b.pdf")));

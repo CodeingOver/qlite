@@ -726,10 +726,12 @@ impl Helper {
 
     /// A click in an items view settled: the Preview follows it to another file like an arrow,
     /// and closes when the click left nothing selected (empty space, or an item that isn't a
-    /// file). Several files, or a selection that couldn't be read, leave it as it is.
+    /// file) only when `close_on_blur` is enabled. Several files, or a selection that couldn't
+    /// be read, leave it as it is.
     fn clicked_to(&mut self, sel: Selection) -> Vec<Action> {
         match sel {
-            Selection::Nothing => self.close(),
+            Selection::Nothing if self.settings.close_on_blur => self.close(),
+            Selection::Nothing => vec![],
             sel => self.browse_to(sel),
         }
     }
