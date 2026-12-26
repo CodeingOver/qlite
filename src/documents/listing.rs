@@ -175,10 +175,10 @@ pub struct DirChild {
 pub type ListSub = Arc<dyn Fn(&str, usize) -> Result<Vec<DirChild>, String> + Send + Sync>;
 
 /// Caps for the background recursive folder size scan.
-const MAX_SCAN_ENTRIES: usize = 50_000;
-const MAX_SCAN_DEPTH: usize = 32;
-const MAX_SCAN_MS: u64 = 10_000;
-const MAX_STAT_DIRS: usize = 4_096;
+const MAX_SCAN_ENTRIES: usize = 1_000_000;
+const MAX_SCAN_DEPTH: usize = 64;
+const MAX_SCAN_MS: u64 = 60_000;
+const MAX_STAT_DIRS: usize = 32_768;
 
 /// A real filesystem folder listing: lists direct children immediately, computes recursive
 /// subfolder sizes on a background thread (skipping symlinks/junctions), and loads a
