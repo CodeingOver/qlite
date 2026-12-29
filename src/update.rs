@@ -295,16 +295,30 @@ fn query_escape(s: &str) -> String {
     out
 }
 
-/// The address a redirect leads to, or None if it must not be followed: only `https://` and
-/// paths on the same host are.
+/// Whether `host` is an official GitHub host that release checks and downloads may contact.
+pub fn allowed_update_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host == "github.com" {
+        return true;
+    }
+    let Some(prefix) = host.strip_suffix(".githubusercontent.com") else { return false };
+    !prefix.is_empty() && !prefix.starts_with('.') && !prefix.ends_with('.') && !prefix.contains("..")
+}
+
+/// The address a redirect leads to, or None if it must not be followed: only `https://` on an
+/// allowed GitHub host (`github.com` or `*.githubusercontent.com`) and same-host relative paths.
 pub fn resolve_location(current_url: &str, location: &str) -> Option<String> {
     let location = location.trim();
+    if location.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     if location.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
-        return Some(location.to_string());
+        let (host, _) = split_https(location)?;
+        return allowed_update_host(host).then(|| location.to_string());
     }
     if location.starts_with('/') && !location.starts_with("//") {
         let (host, _) = split_https(current_url)?;
-        return Some(format!("https://{host}{location}"));
+        return allowed_update_host(host).then(|| format!("https://{host}{location}"));
     }
     None
 }
@@ -315,7 +329,11 @@ pub fn split_https(url: &str) -> Option<(&str, &str)> {
     let rest = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &url[8..])?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (host, path) = rest.split_at(end);
-    let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let host_ok = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
     let path = path.split('#').next().unwrap_or("");
     host_ok.then_some((host, if path.is_empty() { "/" } else if path.starts_with('?') { return None } else { path }))
 }
@@ -661,7 +679,11 @@ fn lock(dir: &Path) -> Result<UpdateLock, LockFail> {
     // Share mode 0: a second opener is refused while this one is open (Windows only; other
     // platforms have no such open, and the lock is then only a name).
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     match options.open(dir.join(LOCK_FILE)) {
         Ok(f) => Ok(UpdateLock(f)),
         // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION

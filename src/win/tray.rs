@@ -404,6 +404,26 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 super::theme::flush_menus();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_COPYDATA => {
+                if let Some((tag, data)) = super::instance::received(lparam) {
+                    let data = data.map(|d| d.to_string_lossy().into_owned());
+                    if matches!(
+                        qlite::helper::intake::read(qlite::helper::intake::Window::Tray, tag, data.as_deref()),
+                        Some(qlite::helper::intake::Request::OpenSettings)
+                    ) {
+                        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                        let now = std::time::Instant::now();
+                        let mut guard = LAST.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(2)) {
+                            *guard = Some(now);
+                            drop(guard);
+                            send(Event::Tray(TrayCommand::OpenSettings));
+                        }
+                        return LRESULT(1);
+                    }
+                }
+                LRESULT(0)
+            }
             // Explorer restarted: the taskbar forgot our icon.
             m if Some(&m) == TASKBAR_CREATED.get() => {
                 ICON_ADDED.store(false, Ordering::Relaxed);

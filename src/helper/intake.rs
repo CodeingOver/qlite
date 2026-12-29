@@ -21,8 +21,10 @@ use crate::handover::{
 /// Which of the Helper's windows the message reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Window {
-    /// The Helper's own message window (`handover::HELPER_WINDOW_CLASS`).
+    /// The Helper's own message window (`handover::HELPER_WINDOW_CLASS`, low-integrity allowed).
     Helper,
+    /// The Helper's hidden tray window (`handover::TRAY_WINDOW_CLASS`, medium-integrity only).
+    Tray,
     /// The decoder broker (`handover::DECODER_BROKER_CLASS`).
     DecoderBroker,
 }
@@ -67,6 +69,10 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             FILE_REQUEST => parse_file_request(data?).map(Request::File),
             _ => None,
         },
+        Window::Tray => match tag {
+            OPEN_SETTINGS => Some(Request::OpenSettings),
+            _ => None,
+        },
         Window::Helper => match tag {
             PINNED => Some(Request::Event(Event::PreviewPinned)),
             UNPINNED => preview_path(data?).map(|p| Request::Event(Event::PreviewUnpinned(p))),
@@ -74,7 +80,6 @@ pub fn read(window: Window, tag: usize, data: Option<&str>) -> Option<Request> {
             RETIRED => Some(Request::Event(Event::ViewerGone)),
             SAVE_SETTING => parse_save(data?).map(|c| Request::Event(Event::SaveSetting(c))),
             RELOAD_SETTINGS => Some(Request::ReloadSettings),
-            OPEN_SETTINGS => Some(Request::OpenSettings),
             STEP_FILE => parse_step(data?).map(Request::StepFile),
             LOOK_UP_HASH => virustotal_url(data?).map(Request::LookUp),
             COPY_OUT => parse_copy_out(data?).map(Request::CopyOut),

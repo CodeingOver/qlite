@@ -262,11 +262,11 @@ pub fn run() {
         if restarted {
             debug::emit(|| DebugEvent::RestartGaveUp);
         } else if !args.iter().any(|a| a == "--helper") {
-            if let Some(helper) = win_instance::helper_window() {
+            if let Some(tray) = win_instance::tray_window() {
                 unsafe {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                 }
-                win_instance::send(helper, qlite::handover::OPEN_SETTINGS, None);
+                win_instance::send(tray, qlite::handover::OPEN_SETTINGS, None);
             }
         }
         return;
@@ -450,15 +450,6 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 reload_settings();
                 true
             }
-            // User ran qlite.exe again while the Helper is running (reopens Settings even when
-            // the tray icon is hidden). Rate-limited so a stray sender cannot spam it.
-            Some(Request::OpenSettings) => {
-                static LAST_OPEN_SETTINGS: AtomicU64 = AtomicU64::new(0);
-                if rate_allow(&LAST_OPEN_SETTINGS, 2000) {
-                    post(Event::Tray(TrayCommand::OpenSettings));
-                }
-                true
-            }
             // Focused Preview asked to move the file manager's selection via arrow keys.
             // Accepted only while our own Preview window holds the foreground.
             Some(Request::StepFile(dir)) => {
@@ -490,13 +481,19 @@ extern "system" fn pin_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 post(e);
                 true
             }
-            // Copy text from a Viewer in an AppContainer.
-            Some(Request::CopyText(text)) => super::viewer::clipboard(hwnd, &text),
+            // Copy text from a Viewer in an AppContainer, only while one of our Preview windows
+            // holds the foreground so background low-integrity processes cannot hijack the clipboard.
+            Some(Request::CopyText(text)) => {
+                let fg = unsafe { GetForegroundWindow() };
+                let ours = win_instance::our_viewer_window().is_some_and(|v| v == fg)
+                    || win_instance::our_pinned_windows().contains(&fg);
+                ours && super::viewer::clipboard(hwnd, &text)
+            }
             // The title bar's Open: only the file this Helper handed that Preview.
             Some(Request::OpenFile(req)) => super::open_file::requested(req),
             // The title bar's Edit in Notepad: checked the same way as Open.
             Some(Request::EditInNotepad(req)) => super::open_file::requested_edit(req),
-            Some(Request::SpawnDecoder(_) | Request::SpawnPlayer(_) | Request::File(_)) | None => false,
+            Some(Request::OpenSettings | Request::SpawnDecoder(_) | Request::SpawnPlayer(_) | Request::File(_)) | None => false,
         };
         return LRESULT(handled as isize);
     }

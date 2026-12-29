@@ -87,13 +87,27 @@ fn the_tag_comes_from_the_redirect_location() {
 fn redirects_are_followed_only_over_https() {
     let from = "https://github.com/CodeingOver/qlite/releases/download/v0.2.0/x.zip";
     assert_eq!(resolve_location(from, "https://release-assets.githubusercontent.com/a?b=c").as_deref(), Some("https://release-assets.githubusercontent.com/a?b=c"));
+    assert_eq!(resolve_location(from, "https://objects.githubusercontent.com/pkg.zip").as_deref(), Some("https://objects.githubusercontent.com/pkg.zip"));
     assert_eq!(resolve_location(from, "/other/path?x=1").as_deref(), Some("https://github.com/other/path?x=1"));
-    for bad in ["http://objects.githubusercontent.com/a", "//evil.example/a", "ftp://x/a", "relative/path", ""] {
+    for bad in [
+        "http://objects.githubusercontent.com/a",
+        "//evil.example/a",
+        "ftp://x/a",
+        "relative/path",
+        "",
+        "https://evil.example/a.zip",
+        "https://github.com.evil.example/a.zip",
+        "https://evilgithubusercontent.com/a.zip",
+        "https://githubusercontent.com/a.zip",
+        "https://.githubusercontent.com/a.zip",
+        "https://objects..githubusercontent.com/a.zip",
+        "https://github.com/a\r\nX-Injected: 1",
+    ] {
         assert_eq!(resolve_location(from, bad), None, "{bad:?}");
     }
     assert_eq!(split_https("https://github.com/a/b?c=d#frag"), Some(("github.com", "/a/b?c=d")));
     assert_eq!(split_https("https://github.com"), Some(("github.com", "/")));
-    for bad in ["http://github.com/a", "https://github.com:8443/a", "https://user@github.com/a", "https:///a", "github.com/a", "https://github.com?x"] {
+    for bad in ["http://github.com/a", "https://github.com:8443/a", "https://user@github.com/a", "https:///a", "github.com/a", "https://github.com?x", "https://.github.com/a", "https://github..com/a"] {
         assert_eq!(split_https(bad), None, "{bad:?}");
     }
 }

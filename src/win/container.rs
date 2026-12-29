@@ -730,29 +730,43 @@ fn carry_out(granted: Grant) -> Option<File> {
     }
 }
 
-/// Opens a subfolder strictly inside `root`, refusing symbolic links, junctions, non-folders,
-/// and any path whose resolved final location escapes `root`.
+/// Opens a subfolder strictly inside `root`, walking every intermediate segment with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (holding parent handles open without `FILE_SHARE_DELETE`
+/// during the walk) so neither an intermediate symlink/junction nor a TOCTOU swap can escape
+/// `root` or trigger outbound SMB authentication.
 fn open_subfolder(root: &Path, path: &Path) -> Option<File> {
     const NAME_SURROGATE: u32 = 0x2000_0000;
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES.0)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | 0x0200_0000)
-        .open(path)
-        .ok()?;
-    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-    let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
-    unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
-    if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
-        return None;
+    const MAX_DEPTH: usize = 128;
+    let root_str = root.to_string_lossy();
+    let rel = grant::descendant_rel(&root_str, &path.to_string_lossy())?;
+    let mut cur = root.to_path_buf();
+    let mut held: Vec<File> = Vec::new();
+    for seg in rel.split('\\') {
+        if held.len() >= MAX_DEPTH {
+            return None;
+        }
+        cur.push(seg);
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | 0x0200_0000)
+            .open(&cur)
+            .ok()?;
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+        unsafe { GetFileInformationByHandleEx(HANDLE(dir.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
+        if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+            return None;
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+            return None;
+        }
+        let real = final_path(&dir)?;
+        grant::descendant_rel(&root_str, &real.to_string_lossy())?;
+        held.push(dir);
     }
-    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
-        return None;
-    }
-    let real = final_path(&file)?;
-    grant::descendant_rel(&root.to_string_lossy(), &real.to_string_lossy())?;
-    Some(file)
+    held.pop()
 }
 
 /// The picture `link` in document `from` points to, by the link rules, if it still is one.

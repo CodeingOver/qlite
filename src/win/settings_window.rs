@@ -133,12 +133,13 @@ const ADMIN_TABS: [&str; 5] = ["General", "File types", "File managers", "Advanc
 const FREE: usize = 2;
 const USERS_CHOOSE: &str = "Users choose";
 
-// Messages from the update threads (`super::update`), each carrying a boxed value.
-/// A `Result<Version, String>`: the newest published version.
+// Wake-up messages from the update threads (`super::update`); payloads live in in-process
+// queues so `lparam` is never dereferenced.
+/// Drains `update::take_checked()`.
 const WM_CHECKED: u32 = WM_APP + 1;
-/// A `String`: what Update now is doing.
+/// Drains `update::take_status()`.
 const WM_UPDATE_STATUS: u32 = WM_APP + 2;
-/// An `update::Outcome`.
+/// Drains `update::take_updated()`.
 const WM_UPDATED: u32 = WM_APP + 3;
 
 /// What each `[types]` name is called here, in the order shown (two columns, across).
@@ -1175,15 +1176,21 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
             }
             WM_CHECKED => {
-                about_checked(*Box::from_raw(lparam.0 as *mut Result<Version, String>));
+                while let Some(res) = update::take_checked() {
+                    about_checked(res);
+                }
                 LRESULT(0)
             }
             WM_UPDATE_STATUS => {
-                about_status(&Box::from_raw(lparam.0 as *mut String), false);
+                while let Some(text) = update::take_status() {
+                    about_status(&text, false);
+                }
                 LRESULT(0)
             }
             WM_UPDATED => {
-                about_updated(*Box::from_raw(lparam.0 as *mut update::Outcome), hwnd);
+                while let Some(outcome) = update::take_updated() {
+                    about_updated(outcome, hwnd);
+                }
                 LRESULT(0)
             }
             WM_DPICHANGED => {

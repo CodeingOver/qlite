@@ -116,6 +116,10 @@ pub const MAX_PINNED: usize = 3;
 /// Class of the Helper's message-only window, where Viewers report pin changes.
 pub const HELPER_WINDOW_CLASS: &str = "qlite_helper";
 
+/// Class of the Helper's hidden top-level tray window (no `MSGFLT_ALLOW`, so low-integrity and
+/// AppContainer processes cannot send `WM_COPYDATA` to it).
+pub const TRAY_WINDOW_CLASS: &str = "qlite_tray";
+
 /// `COPYDATASTRUCT::dwData` tags. To the Helper's window:
 /// - [`PINNED`]: the live Preview was pinned (no payload).
 /// - [`UNPINNED`]: a pinned window became the live Preview again (payload: its UTF-16 path).

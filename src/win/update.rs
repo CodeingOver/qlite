@@ -7,15 +7,16 @@
 //! never touches the network, and nothing here is linked into it: winhttp.dll is loaded by
 //! hand, on the thread that needs it, so no process but a settings window that checks for
 //! updates ever has the networking DLL in it.
-//! Each job runs on a thread of its own and posts its result to the window as a custom message
-//! carrying a boxed value the window takes back (`Box::from_raw`).
+//! Each job runs on a thread of its own, pushes its result onto an in-process queue, and wakes
+//! the window with a plain custom message (carrying no pointers in `lparam`).
 
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -24,11 +25,11 @@ use qlite::update::{self, Channel, Files, Version};
 use windows::{
     core::{w, PCSTR, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE, HWND, LPARAM, WPARAM},
+        Foundation::{CloseHandle, GetLastError, GlobalFree, HANDLE, HGLOBAL, HMODULE, HWND, LPARAM, WPARAM},
         Networking::WinHttp::*,
         System::{
             Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
-            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::{
@@ -89,35 +90,55 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Posts `value` to `hwnd` as `msg`; the window takes it back with `Box::from_raw`.
-fn post<T>(hwnd: isize, msg: u32, value: T) {
-    let raw = Box::into_raw(Box::new(value));
+static CHECKED_QUEUE: Mutex<VecDeque<Result<Version, String>>> = Mutex::new(VecDeque::new());
+static STATUS_QUEUE: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static UPDATED_QUEUE: Mutex<VecDeque<Outcome>> = Mutex::new(VecDeque::new());
+
+/// Pushes `value` onto `queue` and wakes `hwnd` with `msg` (zero `lparam`, so a forged window
+/// message from another process can never supply a raw pointer).
+fn enqueue<T>(queue: &Mutex<VecDeque<T>>, hwnd: isize, msg: u32, value: T) {
+    queue.lock().unwrap_or_else(|p| p.into_inner()).push_back(value);
     unsafe {
-        if PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(raw as isize)).is_err() {
-            drop(Box::from_raw(raw));
+        if PostMessageW(HWND(hwnd as *mut _), msg, WPARAM(0), LPARAM(0)).is_err() {
+            let _ = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_back();
         }
     }
 }
 
-/// Asks GitHub for the newest version on a thread of its own; `msg` arrives at `hwnd` carrying
-/// a `Box<Result<Version, String>>`.
-pub fn spawn_check(hwnd: HWND, msg: u32, channel: Channel) {
-    let hwnd = hwnd.0 as isize;
-    std::thread::spawn(move || post(hwnd, msg, latest_version(channel)));
+/// Pops the next queued version-check result, if any.
+pub fn take_checked() -> Option<Result<Version, String>> {
+    CHECKED_QUEUE.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
 }
 
-/// Installs `version` on a thread of its own. `status` messages carry a `Box<String>` of what
-/// it is doing; `done` carries a `Box<Outcome>`. `debug`: the Helper to start again was
-/// running with `--debug`.
+/// Pops the next queued update status line, if any.
+pub fn take_status() -> Option<String> {
+    STATUS_QUEUE.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+}
+
+/// Pops the next queued update completion outcome, if any.
+pub fn take_updated() -> Option<Outcome> {
+    UPDATED_QUEUE.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+}
+
+/// Asks GitHub for the newest version on a thread of its own; wakes `hwnd` with `msg` and
+/// delivers the result through [`take_checked`].
+pub fn spawn_check(hwnd: HWND, msg: u32, channel: Channel) {
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || enqueue(&CHECKED_QUEUE, hwnd, msg, latest_version(channel)));
+}
+
+/// Installs `version` on a thread of its own. `status` wakes `hwnd` for [`take_status`];
+/// `done` wakes `hwnd` for [`take_updated`]. `debug`: the Helper to start again was running
+/// with `--debug`.
 pub fn spawn_install(hwnd: HWND, version: Version, debug: bool, status: u32, done: u32) {
     let hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let outcome = install(version, debug, &|text| post(hwnd, status, text.to_string()));
-        post(hwnd, done, outcome);
+        let outcome = install(version, debug, &|text| enqueue(&STATUS_QUEUE, hwnd, status, text.to_string()));
+        enqueue(&UPDATED_QUEUE, hwnd, done, outcome);
     });
 }
 
-// WinHTTP, loaded at run time.
+// WinHTTP, loaded at run time from System32 only.
 
 #[allow(clippy::type_complexity)]
 struct Api {
@@ -131,6 +152,7 @@ struct Api {
     query_headers: unsafe extern "system" fn(*mut c_void, u32, PCWSTR, *mut c_void, *mut u32, *mut u32) -> i32,
     read: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32,
     close: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_ie_proxy: Option<unsafe extern "system" fn(*mut WINHTTP_CURRENT_USER_IE_PROXY_CONFIG) -> i32>,
 }
 
 /// The function `name` (ending in a NUL) from `lib`, as the plain function pointer Windows
@@ -143,7 +165,8 @@ unsafe fn symbol(lib: HMODULE, name: &'static str) -> Result<unsafe extern "syst
 fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(w!("winhttp.dll")).map_err(|e| format!("can't load winhttp.dll ({e})"))?;
+        let lib = LoadLibraryExW(w!("winhttp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map_err(|e| format!("can't load winhttp.dll ({e})"))?;
         Ok(Api {
             open: std::mem::transmute(symbol(lib, "WinHttpOpen\0")?),
             connect: std::mem::transmute(symbol(lib, "WinHttpConnect\0")?),
@@ -155,6 +178,7 @@ fn api() -> Result<&'static Api, String> {
             query_headers: std::mem::transmute(symbol(lib, "WinHttpQueryHeaders\0")?),
             read: std::mem::transmute(symbol(lib, "WinHttpReadData\0")?),
             close: std::mem::transmute(symbol(lib, "WinHttpCloseHandle\0")?),
+            get_ie_proxy: symbol(lib, "WinHttpGetIEProxyConfigForCurrentUser\0").ok().map(|f| std::mem::transmute(f)),
         })
     })
     .as_ref()
@@ -180,19 +204,45 @@ fn last_error(what: &str) -> String {
         12002 => "timed out".to_string(),
         12007 | 12163 => "can't find github.com: no network, or a proxy is in the way".to_string(),
         12029 | 12030 => "can't connect to github.com".to_string(),
-        12038 | 12175 | 12157 => "the secure connection to github.com failed".to_string(),
+        12038 | 12057 | 12157 | 12170 | 12175 => "the secure connection to github.com failed".to_string(),
         c => format!("Windows error {c}"),
     };
     format!("{what}: {why}")
 }
 
-/// A session that finds the proxy by itself (Windows' settings, WPAD), or with the system's
-/// default proxy where that isn't supported.
+/// A WinHTTP session that honours an explicit user proxy or PAC URL while skipping WPAD
+/// auto-detection (which is spoofable on untrusted LANs).
 unsafe fn session(api: &Api) -> Result<Handle<'_>, String> {
     let agent = wide(&format!("qlite/{}", update::CURRENT));
-    let mut raw = (api.open)(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY.0, PCWSTR::null(), PCWSTR::null(), 0);
+    let mut raw: *mut c_void = null_mut();
+    if let Some(get_ie_proxy) = api.get_ie_proxy {
+        let mut cfg = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+        if get_ie_proxy(&mut cfg) != 0 {
+            if !cfg.lpszProxy.is_null() {
+                raw = (api.open)(
+                    PCWSTR(agent.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY.0,
+                    PCWSTR(cfg.lpszProxy.0),
+                    PCWSTR(cfg.lpszProxyBypass.0),
+                    0,
+                );
+            } else if !cfg.lpszAutoConfigUrl.is_null() {
+                raw = (api.open)(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY.0, PCWSTR::null(), PCWSTR::null(), 0);
+            } else {
+                raw = (api.open)(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_NO_PROXY.0, PCWSTR::null(), PCWSTR::null(), 0);
+            }
+            for p in [cfg.lpszAutoConfigUrl, cfg.lpszProxy, cfg.lpszProxyBypass] {
+                if !p.is_null() {
+                    let _ = GlobalFree(HGLOBAL(p.0.cast()));
+                }
+            }
+        }
+    }
     if raw.is_null() {
         raw = (api.open)(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY.0, PCWSTR::null(), PCWSTR::null(), 0);
+    }
+    if raw.is_null() {
+        raw = (api.open)(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_NO_PROXY.0, PCWSTR::null(), PCWSTR::null(), 0);
     }
     if raw.is_null() {
         return Err(last_error("can't start a network session"));
@@ -216,10 +266,13 @@ struct Reply {
     body: Vec<u8>,
 }
 
-/// One GET over https, redirects off: the answer's status, its `Location`, and for a 200 the
-/// body, up to `cap` bytes.
+/// One GET over https to an allowed GitHub host, redirects off: the answer's status, its
+/// `Location`, and for a 200 the body, up to `cap` bytes.
 unsafe fn get(api: &Api, session: &Handle, url: &str, cap: usize, deadline: Instant) -> Result<Reply, String> {
     let (host, path) = update::split_https(url).ok_or_else(|| "the address isn't a plain https one".to_string())?;
+    if !update::allowed_update_host(host) {
+        return Err("the address isn't on GitHub".to_string());
+    }
     let (host, path) = (wide(host), wide(path));
     let connection = (api.connect)(session.1, PCWSTR(host.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0);
     if connection.is_null() {
@@ -231,7 +284,10 @@ unsafe fn get(api: &Api, session: &Handle, url: &str, cap: usize, deadline: Inst
         return Err(last_error("can't make the request"));
     }
     let request = Handle(api, request);
-    // Redirects are followed by hand (see `download`), so none leaves https unseen.
+    // Check TLS certificate revocation (OCSP/CRL) and handle redirects by hand so every hop
+    // stays on https and an allowed GitHub host.
+    let revoke = WINHTTP_ENABLE_SSL_REVOCATION;
+    let _ = (api.set_option)(request.1, WINHTTP_OPTION_ENABLE_FEATURE, std::ptr::from_ref(&revoke).cast(), 4);
     let disable = WINHTTP_DISABLE_REDIRECTS;
     (api.set_option)(request.1, WINHTTP_OPTION_DISABLE_FEATURE, std::ptr::from_ref(&disable).cast(), 4);
     if (api.send)(request.1, PCWSTR::null(), 0, null(), 0, 0, 0) == 0 || (api.receive)(request.1, null_mut()) == 0 {

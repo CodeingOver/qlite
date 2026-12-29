@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use qlite::handover::{HELPER_WINDOW_CLASS, PINNED_PROP, VIEWER_READY_EVENT, VIEWER_WINDOW_CLASS};
+use qlite::handover::{HELPER_WINDOW_CLASS, PINNED_PROP, TRAY_WINDOW_CLASS, VIEWER_READY_EVENT, VIEWER_WINDOW_CLASS};
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
@@ -192,6 +192,26 @@ pub fn helper_window() -> Option<HWND> {
     unsafe {
         FindWindowExW(HWND_MESSAGE, None, PCWSTR(class.as_ptr()), PCWSTR::null()).ok().filter(|h| !h.0.is_null())
     }
+}
+
+/// The Helper's hidden top-level tray window belonging to this same qlite.exe. Unlike
+/// [`helper_window`], it never opts into `MSGFLT_ALLOW`, so Windows UIPI blocks low-integrity
+/// and AppContainer senders from sending `WM_COPYDATA` to it.
+pub fn tray_window() -> Option<HWND> {
+    let class = wide(TRAY_WINDOW_CLASS);
+    let mut after = HWND::default();
+    unsafe {
+        while let Ok(h) = FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) {
+            if h.0.is_null() {
+                break;
+            }
+            if runs_our_exe(h) {
+                return Some(h);
+            }
+            after = h;
+        }
+    }
+    None
 }
 
 /// How a window answered a message sent with [`send_answer`].
