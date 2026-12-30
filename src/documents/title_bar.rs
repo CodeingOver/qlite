@@ -49,7 +49,7 @@ const UNSAFE: Color = Color::hex(0x8A8A8A);
 const CROSS: Color = Color::hex(0xE5484D);
 const HINT: [Color; 3] = [Color::hex(0x6A6A6A), Color::hex(0x202020), Color::hex(0xE8E8E8)];
 
-pub const OPEN_HINT: &str = "Open in its default app";
+pub const OPEN_HINT: &str = "Open in its default app (Q)";
 pub const EDIT_HINT: &str = "Edit in Notepad (E)";
 pub const PIN_HINT: &str = "Keep this preview open (P)";
 pub const UNPIN_HINT: &str = "Unpin (P)";
@@ -438,6 +438,11 @@ mod tests {
         let c3 = Content { title: "project", edit_hint: Some("Open in Zed (E)"), ..c };
         TitleBar::draw(&mut f3, &vp, 0, caption(true), &c3, &FixedMeasure);
         assert!(f3.texts().iter().any(|t| *t == "Open in Zed (E)"));
+
+        let mut f4 = frame();
+        let c4 = Content { hover: Some(Button::Open), ..c };
+        TitleBar::draw(&mut f4, &vp, 0, caption(true), &c4, &FixedMeasure);
+        assert!(f4.texts().iter().any(|t| *t == OPEN_HINT));
     }
 
     #[test]

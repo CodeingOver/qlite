@@ -47,6 +47,7 @@ fn keys_the_preview_or_explorer_need_are_refused() {
         "delete",
         "backspace",
         "p",
+        "q",
         "f",
         "f5",
         "ctrl+a",
@@ -62,7 +63,7 @@ fn keys_the_preview_or_explorer_need_are_refused() {
         assert!(Hotkey::parse(bad).is_err(), "{bad:?}");
     }
     // The same letters with other modifiers are fine.
-    for good in ["alt+p", "shift+p", "ctrl+f", "shift+f5", "ctrl+shift+c", "tab"] {
+    for good in ["alt+p", "shift+p", "ctrl+q", "alt+q", "ctrl+f", "shift+f5", "ctrl+shift+c", "tab"] {
         assert!(Hotkey::parse(good).is_ok(), "{good:?}");
     }
 }
@@ -90,6 +91,7 @@ fn keys_the_file_cant_name_or_the_preview_uses_are_refused() {
         (0x61, NONE),
         (vk::F, NONE),
         (vk::P, NONE),
+        (vk::Q, NONE),
         (vk::F5, NONE),
         (vk::C, ctrl),
         (vk::A, ctrl),
@@ -144,6 +146,7 @@ fn the_preview_keys_do_what_they_did() {
     assert_eq!(press(vk::SPACE, shift), Some(Action::PreviewKey), "Space with Shift or Ctrl still closes");
     assert_eq!(press(vk::ESCAPE, NONE), Some(Action::Close));
     assert_eq!(press(vk::P, NONE), Some(Action::Pin));
+    assert_eq!(press(vk::Q, NONE), Some(Action::OpenInApp));
     assert_eq!(press(vk::E, NONE), Some(Action::EditInNotepad));
     assert_eq!(press(vk::F, NONE), Some(Action::ToggleView));
     assert_eq!(press(vk::F5, NONE), Some(Action::Reload));
@@ -164,6 +167,8 @@ fn letter_keys_fire_only_with_their_own_modifiers() {
     let shift = Modifiers { shift: true, ..NONE };
     let ctrl_shift = Modifiers { ctrl: true, shift: true, ..NONE };
     assert_eq!(press(vk::P, shift), None);
+    assert_eq!(press(vk::Q, shift), None);
+    assert_eq!(press(vk::Q, Modifiers { ctrl: true, ..NONE }), None);
     assert_eq!(press(vk::E, shift), None);
     assert_eq!(press(vk::E, Modifiers { ctrl: true, ..NONE }), None);
     assert_eq!(press(vk::F, Modifiers { ctrl: true, ..NONE }), None);
@@ -176,11 +181,11 @@ fn letter_keys_fire_only_with_their_own_modifiers() {
 fn alt_presses_do_nothing_but_the_preview_key() {
     // Windows sends them as system keys (Alt+Space opens the window menu).
     let alt = Modifiers { alt: true, ..NONE };
-    for code in [vk::SPACE, vk::ENTER, vk::P, vk::ESCAPE, vk::LEFT] {
+    for code in [vk::SPACE, vk::ENTER, vk::P, vk::Q, vk::ESCAPE, vk::LEFT] {
         assert_eq!(press(code, alt), None, "{code:#x}");
     }
     let alt_q = Hotkey::parse("alt+q").unwrap();
-    assert_eq!(alt_q.action(0x51, alt), Some(Action::PreviewKey));
+    assert_eq!(alt_q.action(vk::Q, alt), Some(Action::PreviewKey));
 }
 
 #[test]
@@ -218,4 +223,6 @@ fn a_refused_key_says_what_it_does() {
     assert!(why.contains("plays and pauses"), "{why}");
     let why = Hotkey::parse("f5").unwrap_err();
     assert!(why.contains("reloads"), "{why}");
+    let why = Hotkey::parse("q").unwrap_err();
+    assert!(why.contains("opens it in its default app"), "{why}");
 }

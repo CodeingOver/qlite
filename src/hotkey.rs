@@ -31,6 +31,7 @@ pub mod vk {
     pub const E: u16 = 0x45;
     pub const F: u16 = 0x46;
     pub const P: u16 = 0x50;
+    pub const Q: u16 = 0x51;
     pub const T: u16 = 0x54;
     pub const F5: u16 = 0x74;
 }
@@ -174,6 +175,8 @@ pub enum Action {
     SelectAll,
     Copy,
     Pin,
+    /// Open the shown file in its default app.
+    OpenInApp,
     /// Open the shown text file in Notepad.
     EditInNotepad,
     /// Fill or fit.
@@ -219,6 +222,7 @@ const KEYS: &[Entry] = &[
     Entry { vk: vk::C, held: Held::Ctrl, action: Action::Copy, does: "copies" },
     Entry { vk: vk::INSERT, held: Held::Ctrl, action: Action::Copy, does: "copies" },
     Entry { vk: vk::P, held: Held::None, action: Action::Pin, does: "pins it" },
+    Entry { vk: vk::Q, held: Held::None, action: Action::OpenInApp, does: "opens it in its default app" },
     Entry { vk: vk::E, held: Held::None, action: Action::EditInNotepad, does: "opens it in Notepad" },
     Entry { vk: vk::F, held: Held::None, action: Action::ToggleView, does: "switches between fill and fit" },
     Entry { vk: vk::T, held: Held::None, action: Action::ToggleThumbnails, does: "shows or hides page thumbnails" },

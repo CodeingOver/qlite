@@ -585,10 +585,16 @@ fn save_volume_change() {
     super::settings_save::save(Change::Volume(volume));
 }
 
-/// The title bar's Open: the file in its default app. The live Preview closes, as the app
-/// opens under this topmost window; a pinned one stays, as the user asked it to.
+/// The title bar's Open (or Q): the file in its default app. The live Preview closes, as the
+/// app opens under this topmost window; a pinned one stays, as the user asked it to.
 fn open_in_app(hwnd: HWND) {
-    let Some((path, pinned)) = STATE.with(|s| s.borrow().as_ref().map(|v| (v.shown.path().to_path_buf(), v.shown.pinned()))) else { return };
+    let Some((path, pinned)) = STATE.with(|s| {
+        s.borrow().as_ref().and_then(|v| {
+            (!v.bench && super::open_file::offered(v.shown.path())).then(|| (v.shown.path().to_path_buf(), v.shown.pinned()))
+        })
+    }) else {
+        return;
+    };
     if super::open_file::ask(hwnd, &path) && !pinned {
         unsafe { dismiss(hwnd) };
     }
@@ -1308,6 +1314,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     }
                     Some(Action::Copy) => copy(hwnd),
                     Some(Action::Pin) => toggle_pin(hwnd),
+                    Some(Action::OpenInApp) => open_in_app(hwnd),
                     Some(Action::EditInNotepad) => edit_in_notepad(hwnd),
                     Some(Action::ToggleView) => toggle_view(hwnd),
                     Some(Action::ToggleThumbnails) => toggle_thumbnails(hwnd),
@@ -1351,7 +1358,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     toggle_pin(hwnd);
                     return LRESULT(0);
                 }
-                // Open, in the title bar.
+                // Open, in the title bar (same as Q).
                 if STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().over_open(x, y))) {
                     open_in_app(hwnd);
                     return LRESULT(0);
