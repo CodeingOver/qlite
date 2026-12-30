@@ -240,6 +240,9 @@ close_on_blur = false
 # Program opened by Edit (E) on text files (full path to a local .exe, such as Notepad++
 # or VS Code's Code.exe). Empty uses Windows Notepad.
 editor = ""
+# Program opened by Edit (E) on folders (full path to a local .exe, such as Zed or VS Code's
+# Code.exe). Empty hides the button on folders (Open still opens them in Explorer).
+folder_editor = ""
 
 [wheel_turns_pages]
 # true: one mouse wheel notch goes to the next or previous page, as Page Down does in Fit.
@@ -390,6 +393,8 @@ pub struct Settings {
     pub close_on_blur: bool,
     /// Full path to a local `.exe` opened by Edit (E) on text files; `None` uses Windows Notepad.
     pub editor: Option<String>,
+    /// Full path to a local `.exe` opened by Edit (E) on folders; `None` disables the button.
+    pub folder_editor: Option<String>,
     /// Whether audio and video start playing as soon as they open.
     pub autoplay: bool,
     /// How loud audio and video play, 0 to [`MAX_VOLUME`].
@@ -432,6 +437,7 @@ impl Default for Settings {
             always_on_top: true,
             close_on_blur: false,
             editor: None,
+            folder_editor: None,
             autoplay: true,
             volume: MAX_VOLUME,
             program_hash: false,
@@ -761,6 +767,16 @@ macro_rules! flag {
     };
 }
 
+fn want_editor(v: &str, empty_means: &str) -> Result<Option<String>, String> {
+    let raw = parse_toml_string(v).ok_or_else(|| format!("should be a quoted path to a local .exe (or \"\" {empty_means})"))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::open_file::valid_editor(&raw)
+        .map(Some)
+        .ok_or_else(|| "should be a full path to a local .exe (not .bat/.cmd or a network path)".to_string())
+}
+
 /// Every setting, in the order [`DEFAULT_FILE`] lists them.
 const FIELDS: &[Field] = &[
     Field {
@@ -818,15 +834,16 @@ const FIELDS: &[Field] = &[
         keys: Keys::One("editor"),
         write: |s, _| write_toml_string(s.editor.as_deref().unwrap_or("")),
         read: |s, _, v| {
-            let raw = parse_toml_string(v).ok_or_else(|| "should be a quoted path to a local .exe (or \"\" for Notepad)".to_string())?;
-            if raw.trim().is_empty() {
-                s.editor = None;
-                return Ok(());
-            }
-            s.editor = Some(
-                crate::open_file::valid_editor(&raw)
-                    .ok_or_else(|| "should be a full path to a local .exe (not .bat/.cmd or a network path)".to_string())?,
-            );
+            s.editor = want_editor(v, "for Notepad")?;
+            Ok(())
+        },
+    },
+    Field {
+        section: "view",
+        keys: Keys::One("folder_editor"),
+        write: |s, _| write_toml_string(s.folder_editor.as_deref().unwrap_or("")),
+        read: |s, _, v| {
+            s.folder_editor = want_editor(v, "to hide on folders")?;
             Ok(())
         },
     },

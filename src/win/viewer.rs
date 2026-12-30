@@ -263,7 +263,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     let start = start_time();
     set_trace(args.trace);
     trace(&format!("start {}", args.file.display()));
-    super::open_file::set_editor(settings.editor.clone());
+    super::open_file::set_editors(settings.editor.clone(), settings.folder_editor.clone());
 
     // Held until exit, so the Helper and later Viewers know a Preview is open or opening.
     let (mutex, another) = win_instance::claim(handover::VIEWER_MUTEX);
@@ -424,11 +424,21 @@ unsafe fn set_title(hwnd: HWND) {
         if let Some(v) = s.borrow_mut().as_mut() {
             let path = v.shown.path();
             let offered = !v.bench && super::open_file::offered(path);
-            let edit = offered && v.shown.preview().document().edit_offered();
-            let editor = v.settings.editor.as_deref().and_then(qlite::open_file::editor_name).map(str::to_string);
+            let doc = v.shown.preview().document();
+            let (edit, hint) = if offered && doc.edit_offered() {
+                let h = v.settings.editor.as_deref().and_then(qlite::open_file::editor_name).map(|n| format!("Edit in {n} (E)"));
+                (true, h)
+            } else if offered && doc.kind() == "folder" {
+                match v.settings.folder_editor.as_deref().and_then(qlite::open_file::editor_name) {
+                    Some(n) => (true, Some(format!("Open in {n} (E)"))),
+                    None => (false, None),
+                }
+            } else {
+                (false, None)
+            };
             let name = v.shown.title().to_string();
             v.shown.preview_mut().set_title(&name, offered);
-            v.shown.preview_mut().set_edit(edit, editor.as_deref());
+            v.shown.preview_mut().set_edit(edit, hint.as_deref());
         }
     });
     let Some(title) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.window_title())) else { return };
@@ -583,14 +593,15 @@ fn open_in_app(hwnd: HWND) {
     }
 }
 
-/// The title bar's Edit in Notepad (or E): opens text files in Notepad via the Helper.
-/// Dismisses only an unpinned topmost Preview so Notepad isn't hidden behind it.
+/// The title bar's Edit (or E): opens text files in the configured text editor (or Notepad),
+/// or folders in the configured folder editor when set. Dismisses only an unpinned topmost
+/// Preview so the editor isn't hidden behind it.
 fn edit_in_notepad(hwnd: HWND) {
     let Some((path, pinned, on_top)) = STATE.with(|s| {
         s.borrow().as_ref().and_then(|v| {
-            (!v.bench && v.shown.preview().document().edit_offered()).then(|| {
-                (v.shown.path().to_path_buf(), v.shown.pinned(), v.settings.always_on_top)
-            })
+            let doc = v.shown.preview().document();
+            let can_edit = !v.bench && (doc.edit_offered() || (doc.kind() == "folder" && v.settings.folder_editor.is_some()));
+            can_edit.then(|| (v.shown.path().to_path_buf(), v.shown.pinned(), v.settings.always_on_top))
         })
     }) else {
         return;

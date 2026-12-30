@@ -120,7 +120,7 @@ fn reload_settings() {
             RELOAD_AGAIN.store(false, Ordering::SeqCst);
             let loaded = super::load_settings();
             set_sandbox(&loaded.settings);
-            super::open_file::set_editor(loaded.settings.editor.clone());
+            super::open_file::set_editors(loaded.settings.editor.clone(), loaded.settings.folder_editor.clone());
             super::container::set_trusted(loaded.settings.trusted_servers.clone());
             post(Event::SettingsLoaded(loaded));
             if !RELOAD_AGAIN.load(Ordering::SeqCst) {
@@ -296,7 +296,7 @@ pub fn run() {
     debug::heartbeat(Duration::from_secs(60));
 
     set_sandbox(&loaded.settings);
-    super::open_file::set_editor(loaded.settings.editor.clone());
+    super::open_file::set_editors(loaded.settings.editor.clone(), loaded.settings.folder_editor.clone());
     super::container::set_trusted(loaded.settings.trusted_servers.clone());
     // Older versions left the log folder writable at low integrity; one check once it isn't.
     super::sandbox::restore_folder();

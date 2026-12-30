@@ -62,7 +62,7 @@ const PAGE_CLASS: PCWSTR = w!("qlite_settings_page");
 
 /// The window's client size, in 96-DPI pixels.
 const CLIENT_W: i32 = 500;
-const CLIENT_H: i32 = 714;
+const CLIENT_H: i32 = 746;
 
 // Control ids.
 const ID_TAB: i32 = 100;
@@ -83,6 +83,11 @@ const ID_EDITORBROWSE: i32 = 145;
 const ID_EDITORRESET: i32 = 146;
 /// Administrator's window: the custom text editor back to each user's choice.
 const ID_EDITORFREE: i32 = 147;
+const ID_FOLDEREDITOR: i32 = 148;
+const ID_FOLDEREDITORBROWSE: i32 = 149;
+const ID_FOLDEREDITORRESET: i32 = 150;
+/// Administrator's window: the custom folder editor back to each user's choice.
+const ID_FOLDEREDITORFREE: i32 = 151;
 // The type checkboxes have a range of their own, roomy enough for types still to come.
 const ID_TYPE: i32 = 300; // .. ID_TYPE_END
 const ID_TYPE_END: i32 = 360;
@@ -168,6 +173,7 @@ const MANAGED: &str = "Updates are managed by your administrator.";
 const KEY_HINT: &str = "Click the box, then press a key such as Ctrl+Space or F3.";
 const KEY_LISTENING: &str = "Press the key or combination you want (Tab leaves the box).";
 const EDITOR_DEFAULT_LABEL: &str = "Windows Notepad (default)";
+const FOLDER_EDITOR_DEFAULT_LABEL: &str = "None (button hidden on folders)";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ink {
@@ -196,6 +202,8 @@ struct State {
     key: Hotkey,
     /// The custom text editor path in the editor box (`None` = Windows Notepad).
     editor: Option<String>,
+    /// The custom folder editor path in the folder editor box (`None` = hidden on folders).
+    folder_editor: Option<String>,
     /// Debug mode as the user set it; shown ticked regardless while a file manager is on.
     debug: bool,
     /// The window placement to keep (None once "Forget" is pressed).
@@ -226,6 +234,8 @@ struct Admin {
     key_free: bool,
     /// The editor box shows "Users choose".
     editor_free: bool,
+    /// The folder editor box shows "Users choose".
+    folder_editor_free: bool,
     /// Each tab's "Lock this tab" as it was filled: one left as it was keeps whatever that
     /// tab's sections were (a hand-written file may lock only some of them).
     lock_shown: [bool; 5],
@@ -323,6 +333,7 @@ pub fn run(updated_from: Option<&str>) {
             path,
             key: saved.preview_key,
             editor: saved.editor.clone(),
+            folder_editor: saved.folder_editor.clone(),
             debug: saved.debug,
             window: saved.window,
             saved,
@@ -571,24 +582,35 @@ unsafe fn build(hinst: HINSTANCE) {
     check(general, ID_ONTOP, "Keep Preview always on top", (22, 400, 428, 22));
     check(general, ID_CLOSEBLUR, "Close Preview when clicking outside", (22, 424, 428, 22));
     check(general, ID_TRAYICON, "Show icon in system tray (re-run qlite.exe for Settings)", (22, 448, 428, 22));
-    group(general, "Text editor (E)", (8, 480, 452, 58));
+    group(general, "Editors (E)", (8, 480, 452, 90));
     if admin {
-        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (22, 502, 186, 24), Ink::Normal);
-        button(general, ID_EDITORBROWSE, "Browse...", (214, 501, 70, 26));
-        button(general, ID_EDITORRESET, "Notepad", (288, 501, 66, 26));
+        label(general, "Text:", (20, 505, 48, 20));
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (70, 502, 146, 24), Ink::Normal);
+        button(general, ID_EDITORBROWSE, "Browse...", (222, 501, 66, 26));
+        button(general, ID_EDITORRESET, "Notepad", (292, 501, 62, 26));
         button(general, ID_EDITORFREE, USERS_CHOOSE, (358, 501, 90, 26));
+        label(general, "Folders:", (20, 537, 48, 20));
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_FOLDEREDITOR, (70, 534, 146, 24), Ink::Normal);
+        button(general, ID_FOLDEREDITORBROWSE, "Browse...", (222, 533, 66, 26));
+        button(general, ID_FOLDEREDITORRESET, "Off", (292, 533, 62, 26));
+        button(general, ID_FOLDEREDITORFREE, USERS_CHOOSE, (358, 533, 90, 26));
     } else {
-        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (22, 502, 260, 24), Ink::Normal);
-        button(general, ID_EDITORBROWSE, "Browse...", (290, 501, 76, 26));
-        button(general, ID_EDITORRESET, "Default", (372, 501, 74, 26));
+        label(general, "Text:", (20, 505, 48, 20));
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (70, 502, 224, 24), Ink::Normal);
+        button(general, ID_EDITORBROWSE, "Browse...", (300, 501, 72, 26));
+        button(general, ID_EDITORRESET, "Default", (376, 501, 70, 26));
+        label(general, "Folders:", (20, 537, 48, 20));
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_FOLDEREDITOR, (70, 534, 224, 24), Ink::Normal);
+        button(general, ID_FOLDEREDITORBROWSE, "Browse...", (300, 533, 72, 26));
+        button(general, ID_FOLDEREDITORRESET, "Off", (376, 533, 70, 26));
     }
     if admin {
         // Starting for everyone is the administrator's window's own box.
     } else if super::package::packaged() {
         // A Store install starts through its startup task, switched in Windows' Settings.
-        button(general, ID_STARTUP, "Start with Windows...", (10, 546, 180, 28));
+        button(general, ID_STARTUP, "Start with Windows...", (10, 578, 180, 28));
     } else {
-        check(general, ID_STARTUP, "Start qlite with Windows", (10, 548, 300, 22));
+        check(general, ID_STARTUP, "Start qlite with Windows", (10, 580, 300, 22));
     }
 
     // File types. Rows of 22 px keep the buttons and the autoplay box on the page with 16 rows.
@@ -714,7 +736,7 @@ unsafe fn build(hinst: HINSTANCE) {
         );
 
         for page in 0..4 {
-            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 582, 440, 20));
+            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 614, 440, 20));
         }
     }
 
@@ -834,6 +856,9 @@ fn setting_controls() -> Vec<(i32, usize, &'static str, &'static str)> {
     all.push((ID_EDITOR, 0, "view", "editor"));
     all.push((ID_EDITORBROWSE, 0, "view", "editor"));
     all.push((ID_EDITORRESET, 0, "view", "editor"));
+    all.push((ID_FOLDEREDITOR, 0, "view", "folder_editor"));
+    all.push((ID_FOLDEREDITORBROWSE, 0, "view", "folder_editor"));
+    all.push((ID_FOLDEREDITORRESET, 0, "view", "folder_editor"));
     all.push((ID_AUTOPLAY, 1, "media", "autoplay"));
     all.extend(opt_in_apps().enumerate().filter_map(|(i, m)| spec(m).setting.map(|k| (ID_APP + i as i32, 2, "apps", k))));
     all.extend([
@@ -884,6 +909,15 @@ fn editor_label() -> String {
     }
 }
 
+/// What the folder editor box shows for the current state.
+fn folder_editor_label() -> String {
+    match with(|s| (s.folder_editor.clone(), s.admin.as_ref().is_some_and(|a| a.folder_editor_free))) {
+        Some((_, true)) => USERS_CHOOSE.to_string(),
+        Some((Some(path), false)) => path,
+        _ => FOLDER_EDITOR_DEFAULT_LABEL.to_string(),
+    }
+}
+
 /// Puts the settings into the controls.
 fn fill() {
     if is_admin() {
@@ -893,6 +927,7 @@ fn fill() {
     let Some((saved, startup, everyone, key, debug, window)) = with(|s| {
         s.loading = true;
         s.editor = s.saved.editor.clone();
+        s.folder_editor = s.saved.folder_editor.clone();
         (s.saved.clone(), s.startup_saved, s.everyone_starts, s.key, s.debug, s.window)
     }) else {
         return;
@@ -927,6 +962,7 @@ fn fill() {
     set_check(ID_CLOSEBLUR, saved.close_on_blur);
     set_check(ID_TRAYICON, saved.tray_icon);
     set_text(item(ID_EDITOR), &editor_label());
+    set_text(item(ID_FOLDEREDITOR), &folder_editor_label());
     set_text(item(ID_ROWS), &saved.max_rows.to_string());
     set_text(item(ID_COLS), &saved.max_cols.to_string());
     set_check(ID_SANDBOX, saved.sandbox);
@@ -969,6 +1005,7 @@ fn refresh() {
     enable(ID_SPACE, copy_path);
     enable(ID_VIRUSTOTAL, checked(ID_HASH));
     enable(ID_EDITORRESET, with(|s| s.editor.is_some()).unwrap_or(false));
+    enable(ID_FOLDEREDITORRESET, with(|s| s.folder_editor.is_some()).unwrap_or(false));
     let sandbox = checked(ID_SANDBOX);
     let only = checked(ID_CONTAINERONLY);
     // Whether a Viewer could start in the AppContainer from this copy (its files' rights;
@@ -1028,6 +1065,7 @@ fn gather() -> Result<(Settings, bool), (usize, &'static str)> {
         let mut s = st.saved.clone();
         s.preview_key = st.key;
         s.editor = st.editor.clone();
+        s.folder_editor = st.folder_editor.clone();
         s.debug = st.debug;
         s.window = st.window;
         s
@@ -1353,24 +1391,37 @@ fn command(hwnd: HWND, id: i32, code: u32) {
             key_note(KEY_HINT, false);
             changed();
         }
-        ID_EDITORBROWSE => {
-            if let Some(picked) = pick_editor(hwnd) {
+        ID_EDITORBROWSE | ID_FOLDEREDITORBROWSE => {
+            let is_folder = id == ID_FOLDEREDITORBROWSE;
+            let title = if is_folder { w!("Choose folder editor (.exe)") } else { w!("Choose text editor (.exe)") };
+            if let Some(picked) = pick_editor(hwnd, title) {
                 let text = picked.to_string_lossy();
                 match qlite::open_file::valid_editor(&text) {
                     Some(valid) => {
                         with(|s| {
-                            s.editor = Some(valid);
-                            if let Some(a) = s.admin.as_mut() {
-                                a.editor_free = false;
+                            if is_folder {
+                                s.folder_editor = Some(valid);
+                                if let Some(a) = s.admin.as_mut() {
+                                    a.folder_editor_free = false;
+                                }
+                            } else {
+                                s.editor = Some(valid);
+                                if let Some(a) = s.admin.as_mut() {
+                                    a.editor_free = false;
+                                }
                             }
                         });
-                        set_text(item(ID_EDITOR), &editor_label());
+                        if is_folder {
+                            set_text(item(ID_FOLDEREDITOR), &folder_editor_label());
+                        } else {
+                            set_text(item(ID_EDITOR), &editor_label());
+                        }
                         changed();
                     }
                     None => {
                         message(
                             hwnd,
-                            "Choose a local .exe program (for example Notepad++ or VS Code's Code.exe), not a network path or script.",
+                            "Choose a local .exe program (for example Zed, Notepad++, or VS Code's Code.exe), not a network path or script.",
                         );
                     }
                 }
@@ -1393,6 +1444,25 @@ fn command(hwnd: HWND, id: i32, code: u32) {
                 }
             });
             set_text(item(ID_EDITOR), &editor_label());
+            changed();
+        }
+        ID_FOLDEREDITORRESET => {
+            with(|s| {
+                s.folder_editor = None;
+                if let Some(a) = s.admin.as_mut() {
+                    a.folder_editor_free = false;
+                }
+            });
+            set_text(item(ID_FOLDEREDITOR), &folder_editor_label());
+            changed();
+        }
+        ID_FOLDEREDITORFREE => {
+            with(|s| {
+                if let Some(a) = s.admin.as_mut() {
+                    a.folder_editor_free = true;
+                }
+            });
+            set_text(item(ID_FOLDEREDITOR), &folder_editor_label());
             changed();
         }
         ID_ALL | ID_NONE => {
@@ -1419,14 +1489,14 @@ fn command(hwnd: HWND, id: i32, code: u32) {
     }
 }
 
-/// Asks the user for a local `.exe` program to use as the Edit (E) text editor.
-fn pick_editor(owner: HWND) -> Option<PathBuf> {
+/// Asks the user for a local `.exe` program to use as an Edit (E) editor.
+fn pick_editor(owner: HWND, title: PCWSTR) -> Option<PathBuf> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let types = [COMDLG_FILTERSPEC { pszName: w!("Programs (*.exe)"), pszSpec: w!("*.exe") }];
         let _ = dialog.SetFileTypes(&types);
-        let _ = dialog.SetTitle(w!("Choose text editor (.exe)"));
+        let _ = dialog.SetTitle(title);
         if let Ok(options) = dialog.GetOptions() {
             let _ = dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
         }
@@ -1744,6 +1814,7 @@ pub fn run_admin() {
             path: Some(path),
             key: saved.preview_key,
             editor: saved.editor.clone(),
+            folder_editor: saved.folder_editor.clone(),
             debug: saved.debug,
             window: None,
             saved,
@@ -1760,7 +1831,7 @@ pub fn run_admin() {
             about: About { latest: None, busy: Busy::Idle, packaged: false, cant_update: false, updated_from: None, managed: false, for_everyone: false },
             locked_ids: Vec::new(),
             locked: Vec::new(),
-            admin: Some(Admin { before, key_free: false, editor_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),
+            admin: Some(Admin { before, key_free: false, editor_free: false, folder_editor_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
         build(hinst);
@@ -1821,13 +1892,16 @@ fn admin_fill() {
     let on = |section: &str, key: &str, value: bool| before.sets(section, key).then_some(value);
     with(|s| {
         s.editor = before.settings.editor.clone();
+        s.folder_editor = before.settings.folder_editor.clone();
         if let Some(a) = s.admin.as_mut() {
             a.key_free = !before.sets("keys", "preview");
             a.editor_free = !before.sets("view", "editor");
+            a.folder_editor_free = !before.sets("view", "folder_editor");
         }
     });
     set_text(item(ID_KEYBOX), &key_label());
     set_text(item(ID_EDITOR), &editor_label());
+    set_text(item(ID_FOLDEREDITOR), &folder_editor_label());
     let theme = if before.sets("view", "theme") { [Choice::System, Choice::Light, Choice::Dark].iter().position(|c| *c == v.theme).unwrap_or(0) } else { 3 };
     for i in 0..4 {
         set_check(ID_THEME + i as i32, i == theme);
@@ -1908,8 +1982,10 @@ fn admin_refresh() {
 
 /// The file as the controls show it. Err names the problem (and the tab it is on).
 fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
-    let (before, key, key_free, editor, editor_free, lock_shown, lock_now) = with(|s| {
-        s.admin.as_ref().map(|a| (a.before.clone(), s.key, a.key_free, s.editor.clone(), a.editor_free, a.lock_shown, a.lock_now))
+    let (before, key, key_free, editor, editor_free, folder_editor, folder_editor_free, lock_shown, lock_now) = with(|s| {
+        s.admin.as_ref().map(|a| {
+            (a.before.clone(), s.key, a.key_free, s.editor.clone(), a.editor_free, s.folder_editor.clone(), a.folder_editor_free, a.lock_shown, a.lock_now)
+        })
     })
     .flatten()
     .ok_or((0, ""))?;
@@ -1929,6 +2005,10 @@ fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
     if !editor_free {
         s.editor = editor;
         take(("view", "editor"), true);
+    }
+    if !folder_editor_free {
+        s.folder_editor = folder_editor;
+        take(("view", "folder_editor"), true);
     }
     if let Some(i) = (0..3).find(|i| checked(ID_THEME + i)) {
         s.theme = [Choice::System, Choice::Light, Choice::Dark][i as usize];

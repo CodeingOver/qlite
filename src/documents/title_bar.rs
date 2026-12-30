@@ -111,8 +111,9 @@ pub struct Content<'a> {
     pub protection: Option<&'a Protection>,
     pub open: bool,
     pub edit: bool,
-    /// Short name of the configured custom text editor (without `.exe`), or `None` for Notepad.
-    pub editor_name: Option<&'a str>,
+    /// Custom tooltip for the Edit button (e.g. `"Edit in Code (E)"` or `"Open in Zed (E)"`);
+    /// `None` uses [`EDIT_HINT`].
+    pub edit_hint: Option<&'a str>,
     pub hover: Option<Button>,
 }
 
@@ -303,8 +304,8 @@ fn hint(b: Button, c: &Content) -> Option<String> {
         Button::Pin if c.pinned == Some(true) => UNPIN_HINT.to_string(),
         Button::Pin => PIN_HINT.to_string(),
         Button::Open => OPEN_HINT.to_string(),
-        Button::Edit => match c.editor_name {
-            Some(name) if !name.is_empty() => format!("Edit in {name} (E)"),
+        Button::Edit => match c.edit_hint {
+            Some(hint) if !hint.is_empty() => hint.to_string(),
             _ => EDIT_HINT.to_string(),
         },
         Button::View if c.view == Some(ViewMode::Fit) => FIT_HINT.to_string(),
@@ -393,7 +394,7 @@ mod tests {
     }
 
     fn content<'a>(p: &'a Protection) -> Content<'a> {
-        Content { title: "report.pdf", page: Some((2, 12)), view: Some(ViewMode::Fill), pinned: Some(false), protection: Some(p), open: true, edit: false, editor_name: None, hover: None }
+        Content { title: "report.pdf", page: Some((2, 12)), view: Some(ViewMode::Fill), pinned: Some(false), protection: Some(p), open: true, edit: false, edit_hint: None, hover: None }
     }
 
     #[test]
@@ -418,7 +419,7 @@ mod tests {
         let p = Protection::Contained;
         let mut f = frame();
         let vp = Viewport::new(800, 600);
-        let c = Content { title: "notes.txt", page: None, view: None, pinned: Some(false), protection: Some(&p), open: true, edit: true, editor_name: None, hover: Some(Button::Edit) };
+        let c = Content { title: "notes.txt", page: None, view: None, pinned: Some(false), protection: Some(&p), open: true, edit: true, edit_hint: None, hover: Some(Button::Edit) };
         let bar = TitleBar::draw(&mut f, &vp, 0, caption(true), &c, &FixedMeasure);
         let right = 800 - 138;
         assert_eq!(bar.hit(right - 1, -16), Some(Button::Pin));
@@ -429,9 +430,14 @@ mod tests {
         assert!(f.texts().iter().any(|t| *t == EDIT_HINT));
 
         let mut f2 = frame();
-        let c2 = Content { editor_name: Some("Code"), ..c };
+        let c2 = Content { edit_hint: Some("Edit in Code (E)"), ..c };
         TitleBar::draw(&mut f2, &vp, 0, caption(true), &c2, &FixedMeasure);
         assert!(f2.texts().iter().any(|t| *t == "Edit in Code (E)"));
+
+        let mut f3 = frame();
+        let c3 = Content { title: "project", edit_hint: Some("Open in Zed (E)"), ..c };
+        TitleBar::draw(&mut f3, &vp, 0, caption(true), &c3, &FixedMeasure);
+        assert!(f3.texts().iter().any(|t| *t == "Open in Zed (E)"));
     }
 
     #[test]
@@ -448,7 +454,7 @@ mod tests {
     fn hidden_buttons_take_no_room() {
         let mut f = frame();
         let vp = Viewport::new(800, 600);
-        let c = Content { title: "a.txt", page: None, view: None, pinned: Some(true), protection: None, open: false, edit: false, editor_name: None, hover: Some(Button::Pin) };
+        let c = Content { title: "a.txt", page: None, view: None, pinned: Some(true), protection: None, open: false, edit: false, edit_hint: None, hover: Some(Button::Pin) };
         let bar = TitleBar::draw(&mut f, &vp, 0, caption(true), &c, &FixedMeasure);
         assert_eq!(bar.hit(800 - 138 - 41, -16), None);
         assert!(f.texts().iter().any(|t| *t == UNPIN_HINT), "the hint shows while hovered");
