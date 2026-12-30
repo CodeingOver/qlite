@@ -42,20 +42,25 @@ pub fn offered(path: &Path) -> bool {
     open_file::offered(path)
 }
 
+/// Whether `path` may be opened by Edit (`E`) in an editor executable.
+pub fn edit_offered(path: &Path) -> bool {
+    open_file::edit_offered(path)
+}
+
 /// The Viewer: asks the Helper to open `path`, which this window shows. True if it was taken
 /// (or, with no Helper and no sandbox, opened here).
 pub fn ask(hwnd: HWND, path: &Path) -> bool {
-    ask_tag(hwnd, path, OPEN_FILE, spawn_open)
+    ask_tag(hwnd, path, OPEN_FILE, offered, spawn_open)
 }
 
 /// The Viewer: asks the Helper to open text file `path` in the configured text editor, or
 /// folder `path` in the configured folder editor.
 pub fn ask_edit(hwnd: HWND, path: &Path) -> bool {
-    ask_tag(hwnd, path, EDIT_IN_NOTEPAD, spawn_edit)
+    ask_tag(hwnd, path, EDIT_IN_NOTEPAD, edit_offered, spawn_edit)
 }
 
-fn ask_tag(hwnd: HWND, path: &Path, tag: usize, direct: fn(std::path::PathBuf) -> bool) -> bool {
-    if !offered(path) {
+fn ask_tag(hwnd: HWND, path: &Path, tag: usize, allow: fn(&Path) -> bool, direct: fn(std::path::PathBuf) -> bool) -> bool {
+    if !allow(path) {
         return false;
     }
     if let Some(helper) = super::instance::helper_window() {
@@ -100,10 +105,10 @@ pub fn requested_edit(req: OpenRequest) -> bool {
 }
 
 /// Opens `path` in the configured editor on a background thread: for directories, uses only
-/// `[view] folder_editor` (never Notepad); for files, refuses dangerous extensions and falls
-/// back to `System32\notepad.exe`.
+/// `[view] folder_editor` (never Notepad); for files, passes `path` as data to the editor
+/// executable (never `ShellExecuteW`), falling back to `System32\notepad.exe`.
 fn spawn_edit(path: std::path::PathBuf) -> bool {
-    if !open_file::offered(&path) {
+    if !open_file::edit_offered(&path) {
         return false;
     }
     let editor = configured_editor();
@@ -122,16 +127,6 @@ fn spawn_edit(path: std::path::PathBuf) -> bool {
                     super::tray::open_folder_in_editor(folder_editor.as_deref(), &path);
                 }
                 return;
-            }
-            if let Some(raw_ext) = path.extension().and_then(|e| e.to_str()) {
-                let clean = raw_ext.trim_end_matches(['.', ' ']);
-                if clean.is_empty() {
-                    return;
-                }
-                let ext: Vec<u16> = format!(".{clean}").encode_utf16().chain(Some(0)).collect();
-                if AssocIsDangerous(PCWSTR(ext.as_ptr())).as_bool() {
-                    return;
-                }
             }
             super::tray::open_in_editor(editor.as_deref(), &path);
         })

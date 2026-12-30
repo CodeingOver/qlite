@@ -170,13 +170,20 @@ fn open_settings_and_step_file_are_checked() {
 
 #[test]
 fn edit_in_notepad_is_checked() {
-    use qlite::open_file::{request, EDIT_IN_NOTEPAD};
+    use qlite::open_file::{request, EDIT_IN_NOTEPAD, OPEN_FILE};
     use std::path::Path;
-    let ok = request(42, Path::new(r"C:\notes\todo.txt"));
-    assert!(matches!(helper(EDIT_IN_NOTEPAD, Some(&ok)), Some(Request::EditInNotepad(r)) if r.hwnd == 42 && r.path == Path::new(r"C:\notes\todo.txt")));
-    assert!(read(Window::DecoderBroker, EDIT_IN_NOTEPAD, Some(&ok)).is_none());
+    for path in [r"C:\notes\todo.txt", r"C:\scripts\update.ps1", r"C:\scripts\run.bat", r"C:\scripts\tool.py"] {
+        let ok = request(42, Path::new(path));
+        assert!(matches!(helper(EDIT_IN_NOTEPAD, Some(&ok)), Some(Request::EditInNotepad(r)) if r.hwnd == 42 && r.path == Path::new(path)), "{path}");
+        assert!(read(Window::DecoderBroker, EDIT_IN_NOTEPAD, Some(&ok)).is_none());
+    }
+    // Open still refuses scripts.
+    for script in [r"42|C:\scripts\update.ps1", r"42|C:\scripts\run.bat"] {
+        assert!(helper(OPEN_FILE, Some(script)).is_none(), "OPEN_FILE must refuse {script}");
+    }
     for bad in [
-        r"42|C:\notes\run.bat",
+        r"42|C:\bin\setup.exe",
+        r"42|C:\bin\shortcut.lnk",
         r"42|C:\notes\doc.txt:$DATA",
         r"42|\\?\C:\notes\todo.txt",
         r"0|C:\notes\todo.txt",

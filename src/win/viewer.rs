@@ -423,12 +423,13 @@ unsafe fn set_title(hwnd: HWND) {
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
             let path = v.shown.path();
-            let offered = !v.bench && super::open_file::offered(path);
+            let open = !v.bench && super::open_file::offered(path);
+            let edit_ok = !v.bench && super::open_file::edit_offered(path);
             let doc = v.shown.preview().document();
-            let (edit, hint) = if offered && doc.edit_offered() {
+            let (edit, hint) = if edit_ok && doc.edit_offered() {
                 let h = v.settings.editor.as_deref().and_then(qlite::open_file::editor_name).map(|n| format!("Edit in {n} (E)"));
                 (true, h)
-            } else if offered && doc.kind() == "folder" {
+            } else if edit_ok && doc.kind() == "folder" {
                 match v.settings.folder_editor.as_deref().and_then(qlite::open_file::editor_name) {
                     Some(n) => (true, Some(format!("Open in {n} (E)"))),
                     None => (false, None),
@@ -437,7 +438,7 @@ unsafe fn set_title(hwnd: HWND) {
                 (false, None)
             };
             let name = v.shown.title().to_string();
-            v.shown.preview_mut().set_title(&name, offered);
+            v.shown.preview_mut().set_title(&name, open);
             v.shown.preview_mut().set_edit(edit, hint.as_deref());
         }
     });
@@ -600,7 +601,9 @@ fn edit_in_notepad(hwnd: HWND) {
     let Some((path, pinned, on_top)) = STATE.with(|s| {
         s.borrow().as_ref().and_then(|v| {
             let doc = v.shown.preview().document();
-            let can_edit = !v.bench && (doc.edit_offered() || (doc.kind() == "folder" && v.settings.folder_editor.is_some()));
+            let can_edit = !v.bench
+                && super::open_file::edit_offered(v.shown.path())
+                && (doc.edit_offered() || (doc.kind() == "folder" && v.settings.folder_editor.is_some()));
             can_edit.then(|| (v.shown.path().to_path_buf(), v.shown.pinned(), v.settings.always_on_top))
         })
     }) else {

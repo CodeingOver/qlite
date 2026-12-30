@@ -33,29 +33,60 @@ const PROGRAMS: &[&str] = &[
     "der", "cer", "p7b", "pfx", "iqy", "slk", "theme", "themepack", "deskthemepack", "mof", "jnlp", "vhd", "vhdx", "iso", "img", "rdp", "sct",
 ];
 
-/// Whether the title bar offers Open for `path`: not a program or script (by name only:
-/// nothing is read). A folder is offered: it opens in Explorer.
-pub fn offered(path: &Path) -> bool {
-    let Some(raw) = path.to_str() else { return false };
+/// Compiled binaries, disk images, installers and binary shell shortcuts that are never plain
+/// text to edit. Text scripts (`.ps1`, `.bat`, `.cmd`, `.py`, `.js`, `.sh`, `.vbs`, `.reg`,
+/// `.inf`...) are intentionally NOT listed here: Edit passes the path as data to a configured
+/// editor executable (`Command::new(editor).arg(path)`), never `ShellExecuteW`.
+const NON_EDITABLE_BINARIES: &[&str] = &[
+    "exe", "com", "scr", "pif", "cpl", "msc", "msi", "msp", "mst", "msu", "appx", "msix", "appxbundle", "msixbundle", "dll", "ocx", "sys", "drv",
+    "efi", "lnk", "chm", "hlp", "jar", "pyc", "pyo", "pyz", "pyzw", "xll", "ade", "adp", "mde", "mdb", "accde", "grp", "p7b", "pfx", "der", "vhd",
+    "vhdx", "iso", "img", "diagcab", "gadget",
+];
+
+/// Returns the final path component if `path` passes basic Windows path safety checks (UTF-8,
+/// no verbatim/device prefix, no NUL, no NTFS alternate data stream, no trailing dot/space).
+fn safe_leaf(path: &Path) -> Option<&str> {
+    let raw = path.to_str()?;
     // Refuse verbatim/device prefixes and NTFS alternate data streams (`:` past the drive).
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") || raw.contains('\0') {
-        return false;
+        return None;
     }
     let after_drive = if raw.as_bytes().get(1) == Some(&b':') { &raw[2..] } else { raw };
     if after_drive.contains(':') {
-        return false;
+        return None;
     }
-    // Windows strips trailing dots and spaces when resolving names in ShellExecuteW; reject
-    // them so `evil.exe.` or `evil.exe ` can't slip past the extension check.
+    // Windows strips trailing dots and spaces when resolving names; reject them so
+    // `evil.exe.` or `evil.exe ` can't slip past extension checks.
     let trimmed = raw.trim_end_matches(['\\', '/']);
     let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
     if leaf.ends_with(['.', ' ']) {
-        return false;
+        return None;
     }
+    Some(leaf)
+}
+
+/// Whether the title bar offers Open for `path`: not a program or script (by name only:
+/// nothing is read). A folder is offered: it opens in Explorer.
+pub fn offered(path: &Path) -> bool {
+    let Some(leaf) = safe_leaf(path) else { return false };
     match Path::new(leaf).extension().and_then(|e| e.to_str()) {
         Some(ext) => {
             let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
             !ext.is_empty() && !PROGRAMS.contains(&ext.as_str())
+        }
+        None => true,
+    }
+}
+
+/// Whether `path` may be opened by Edit (`E`): allows text scripts (`.ps1`, `.bat`, `.py`...)
+/// and folders because Edit passes the path as data to an editor `.exe` rather than calling
+/// `ShellExecuteW`, while still refusing unsafe path shapes and non-editable binaries.
+pub fn edit_offered(path: &Path) -> bool {
+    let Some(leaf) = safe_leaf(path) else { return false };
+    match Path::new(leaf).extension().and_then(|e| e.to_str()) {
+        Some(ext) => {
+            let ext = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+            !ext.is_empty() && !NON_EDITABLE_BINARIES.contains(&ext.as_str())
         }
         None => true,
     }
@@ -81,6 +112,15 @@ pub fn parse(data: &str) -> Option<OpenRequest> {
     let hwnd = hwnd.parse().ok().filter(|&h: &isize| h != 0)?;
     let path = crate::helper::intake::preview_path(path)?;
     offered(&path).then_some(OpenRequest { hwnd, path })
+}
+
+/// The request in an [`EDIT_IN_NOTEPAD`] message, or `None`: malformed, not spelled like a
+/// previewed file, or a type/path refused by [`edit_offered`]. Spelling only: nothing is opened.
+pub fn parse_edit(data: &str) -> Option<OpenRequest> {
+    let (hwnd, path) = data.split_once('|')?;
+    let hwnd = hwnd.parse().ok().filter(|&h: &isize| h != 0)?;
+    let path = crate::helper::intake::preview_path(path)?;
+    edit_offered(&path).then_some(OpenRequest { hwnd, path })
 }
 
 /// Validates and normalizes a configured custom text editor path: must be an absolute path on
@@ -182,6 +222,46 @@ mod tests {
             assert!(!editable_kind(no), "{no}");
         }
         assert_ne!(EDIT_IN_NOTEPAD, OPEN_FILE);
+    }
+
+    #[test]
+    fn edit_offered_allows_text_scripts_and_refuses_binaries_and_unsafe_paths() {
+        for ok in [
+            r"C:\scripts\update.ps1",
+            r"C:\scripts\module.psm1",
+            r"C:\scripts\build.bat",
+            r"C:\scripts\run.CMD",
+            r"C:\scripts\app.py",
+            r"C:\scripts\index.js",
+            r"C:\scripts\deploy.sh",
+            r"C:\scripts\tweak.reg",
+            r"C:\scripts\setup.inf",
+            r"C:\scripts\README",
+            r"C:\projects\qlite",
+        ] {
+            assert!(edit_offered(Path::new(ok)), "edit should allow {ok}");
+            assert!(parse_edit(&request(99, Path::new(ok))).is_some(), "parse_edit should allow {ok}");
+        }
+        // Open still refuses executable scripts.
+        for still_blocked_for_open in [r"C:\scripts\update.ps1", r"C:\scripts\build.bat", r"C:\scripts\app.py", r"C:\scripts\index.js", r"C:\scripts\deploy.sh"] {
+            assert!(!offered(Path::new(still_blocked_for_open)), "open must still block {still_blocked_for_open}");
+            assert_eq!(parse(&request(99, Path::new(still_blocked_for_open))), None);
+        }
+        for no in [
+            r"C:\bin\setup.exe",
+            r"C:\bin\lib.dll",
+            r"C:\bin\pkg.msi",
+            r"C:\bin\shortcut.lnk",
+            r"C:\bin\disk.iso",
+            r"C:\scripts\update.ps1:$DATA",
+            r"C:\scripts\update.ps1.",
+            r"C:\scripts\update.ps1 ",
+            r"\\?\C:\scripts\update.ps1",
+            r"\\.\C:\scripts\update.ps1",
+        ] {
+            assert!(!edit_offered(Path::new(no)), "edit should refuse {no}");
+            assert_eq!(parse_edit(&request(99, Path::new(no))), None);
+        }
     }
 
     #[test]
