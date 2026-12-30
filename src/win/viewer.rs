@@ -489,6 +489,7 @@ unsafe fn path_message(hwnd: HWND, tag: usize, path: &Path) -> LRESULT {
 fn swap_to(hwnd: HWND, path: &Path) -> bool {
     trace(&format!("swap {}", path.display()));
     let mut was_hidden = false;
+    let mut bench = false;
     let swapped = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(v) = s.as_mut() else { return false };
@@ -498,6 +499,7 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
         }
         super::copy_out::note_shown(std::process::id(), path);
         was_hidden = std::mem::take(&mut v.hidden);
+        bench = v.bench;
         if hosted() {
             // The host owns the frame: no Pin button inside it.
             v.shown.preview_mut().set_pinned(None);
@@ -514,14 +516,21 @@ fn swap_to(hwnd: HWND, path: &Path) -> bool {
     if swapped {
         unsafe {
             set_title(hwnd);
-            // The live Preview stays above pinned windows, even one clicked since it opened.
-            raise(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             if was_hidden {
-                // Back from lingering: shown without activation, first frame drawn at once.
+                // Back from lingering: focus Preview on reopen (unless hosted or bench) so
+                // shortcuts like Q/E/P/F work immediately; first frame drawn at once.
                 let _ = KillTimer(hwnd, LINGER_TIMER);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let activate = !hosted() && !bench;
+                let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+                raise(hwnd);
+                if activate {
+                    let _ = SetForegroundWindow(hwnd);
+                }
                 let _ = UpdateWindow(hwnd);
+            } else {
+                // Already visible: keep above pinned windows without stealing focus from Explorer.
+                raise(hwnd);
             }
             if hosted() {
                 let _ = UpdateWindow(hwnd);
@@ -1025,24 +1034,30 @@ unsafe fn run_window(title: &str, saved: Option<WindowRect>, host: Option<HostSp
     }
     // Pictures decoded off the paint path repaint this window when they are ready.
     super::platform::set_wake_window(hwnd);
-    // The window exists: a Helper waiting to hand over a file can do it now.
-    win_instance::signal_ready();
     trace("window created");
     let scale = placement::scale_of(hwnd);
     let slop = GetSystemMetrics(SM_CXDRAG).max(GetSystemMetrics(SM_CYDRAG));
-    STATE.with(|s| {
-        if let Some(v) = s.borrow_mut().as_mut() {
+    let activate = !hosted() && STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(v) = s.as_mut() {
             v.shown.preview_mut().set_scale(scale);
             v.shown.preview_mut().set_drag_slop(slop);
+            !v.bench
+        } else {
+            true
         }
     });
-    // Shown without activation: Explorer keeps the keyboard, so Space/Esc and (later) the
-    // arrow keys still go there. Clicking the Preview gives it focus as usual.
-    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    // And raised to the top of the topmost band, still without taking the focus.
+    // Focus Preview on open (unless hosted or bench) so shortcuts like Q/E/P/F work at once.
+    let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+    // Placed at the top of the topmost band (or once above Explorer when always_on_top is off).
     raise(hwnd);
+    if activate {
+        let _ = SetForegroundWindow(hwnd);
+    }
     // Sends WM_PAINT straight to wndproc: the first frame is drawn before the loop starts.
     let _ = UpdateWindow(hwnd);
+    // The window exists and is visible: a Helper waiting to hand over a file (or focus it) can go now.
+    win_instance::signal_ready();
     host_ready();
     // The icon after the first frame, so loading it never delays the first pixel.
     set_icons(hwnd);

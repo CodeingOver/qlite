@@ -43,7 +43,7 @@ use windows::{
             Com::*,
             LibraryLoader::GetModuleHandleW,
             Threading::{
-                CreateEventW, GetExitCodeProcess, OpenProcess, SetEvent, TerminateProcess, WaitForMultipleObjects,
+                CreateEventW, GetExitCodeProcess, OpenProcess, ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects,
                 WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             },
         },
@@ -314,6 +314,7 @@ pub fn run() {
             inbox_event: HANDLE(inbox_event as *mut _),
             ready_event: win_instance::ready_event(),
             viewer: None,
+            focus_on_ready: None,
         };
         let mut runtime = Runtime::new(ports);
         tray::set_theme(loaded.settings.theme);
@@ -557,6 +558,8 @@ struct Win32 {
     ready_event: Option<HANDLE>,
     /// The Viewer last started or handed a file.
     viewer: Option<Watched>,
+    /// PID of a freshly started Viewer to bring to the foreground once its ready event fires.
+    focus_on_ready: Option<u32>,
 }
 
 /// A Viewer the Helper watches: its process id, a handle to wait on, and the kind it runs as
@@ -699,6 +702,7 @@ impl Win32 {
 
     /// The watched Viewer ended: its exit code, and stop watching it.
     fn viewer_exited(&mut self) -> Option<u32> {
+        self.focus_on_ready = None;
         let watched = self.viewer.take()?;
         let Watched { pid, process: h, kind, .. } = watched;
         let mut code = 0u32;
@@ -739,7 +743,7 @@ impl Inbox for Win32 {
                 n += 1;
                 n - 1
             });
-            let ready_at = self.ready_event.filter(|_| ready).map(|h| {
+            let ready_at = self.ready_event.filter(|_| ready || self.focus_on_ready.is_some()).map(|h| {
                 handles[n] = h;
                 n += 1;
                 n - 1
@@ -764,12 +768,25 @@ impl Inbox for Win32 {
                 return Wake::ViewerExited(self.viewer_exited());
             }
             if Some(i) == ready_at {
-                return Wake::ViewerReady;
+                if let Some(pid) = self.focus_on_ready.take() {
+                    if let Some(hwnd) = win_instance::our_viewer_window() {
+                        let mut win_pid = 0u32;
+                        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut win_pid)) };
+                        if win_pid == pid {
+                            unsafe { bring_to_foreground(hwnd) };
+                        }
+                    }
+                }
+                if ready {
+                    return Wake::ViewerReady;
+                }
+                continue;
             }
             // WAIT_FAILED: only a bad handle can cause it. Drop the Viewer's (as gone), then
             // the ready event, rather than spin; with only the inbox left, stop.
             debug::emit(|| DebugEvent::WaitFailed { result: r.0 });
             if let Some(w) = self.viewer.take() {
+                self.focus_on_ready = None;
                 w.close();
                 return Wake::ViewerExited(None);
             }
@@ -898,10 +915,31 @@ fn end_stuck(hwnd: HWND) {
     debug::emit(|| DebugEvent::ViewerStuck { viewer_pid: pid });
 }
 
+/// Grants `pid` foreground-activation permission past Windows' foreground lock.
+/// A zero-op mouse input (no movement, no button) marks this Medium-integrity Helper as the
+/// last-input recipient so `AllowSetForegroundWindow` succeeds even right after Explorer input.
+unsafe fn allow_foreground(pid: u32) {
+    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT::default() } };
+    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    let _ = AllowSetForegroundWindow(pid);
+}
+
+/// Focuses `hwnd` if it is visible and not already the foreground window (fallback when
+/// key-up input in Explorer revoked `AllowSetForegroundWindow` before the Viewer showed).
+unsafe fn bring_to_foreground(hwnd: HWND) {
+    if GetForegroundWindow() == hwnd || !IsWindowVisible(hwnd).as_bool() {
+        return;
+    }
+    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT::default() } };
+    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    let _ = SetForegroundWindow(hwnd);
+}
+
 impl ViewerProcess for Win32 {
     fn hand_over(&mut self, path: &Path) -> Delivery {
         match win_instance::our_viewer_window() {
             Some(hwnd) => {
+                self.focus_on_ready = None;
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
                 // A Viewer takes the file only if it is of the kind the plan would start now
@@ -915,6 +953,12 @@ impl ViewerProcess for Win32 {
                     win_instance::close(hwnd);
                     super::container::dismiss_asks(pid);
                     return Delivery::NoViewer;
+                }
+                // Reopening from lingering hidden state focuses Preview; switching files while
+                // already visible preserves whichever window currently holds focus.
+                let was_hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+                if was_hidden {
+                    unsafe { allow_foreground(pid) };
                 }
                 // One in the AppContainer can't open the file by name: the handle goes with the path.
                 let delivered = match running {
@@ -949,6 +993,9 @@ impl ViewerProcess for Win32 {
                         return Delivery::NoViewer;
                     }
                 }
+                if was_hidden {
+                    unsafe { bring_to_foreground(hwnd) };
+                }
                 debug::emit(|| DebugEvent::Handover { file: path });
                 // A "Load the pictures?" box asked about the file it showed before.
                 super::container::dismiss_asks(pid);
@@ -973,6 +1020,7 @@ impl ViewerProcess for Win32 {
     }
 
     fn start(&mut self, path: &Path, failed: bool) {
+        self.focus_on_ready = None;
         let Ok(exe) = std::env::current_exe() else { return };
         let line = qlite::cli::viewer_args(path, failed, debug::on());
         let args: Vec<&std::ffi::OsStr> = line.iter().map(|a| a.as_os_str()).collect();
@@ -995,8 +1043,15 @@ impl ViewerProcess for Win32 {
                 &args
             };
             let base = Launch { outside: launch::outside_text(p, last_error.clone().or_else(super::container::why_not)), ..base.clone() };
+            if let Some(h) = self.ready_event {
+                unsafe {
+                    let _ = ResetEvent(h);
+                }
+            }
             match self.start_kind(p, &exe, args, &base, texts.as_ref(), path) {
                 Ok((pid, process, ran)) => {
+                    unsafe { allow_foreground(pid) };
+                    self.focus_on_ready = Some(pid);
                     debug::emit(|| DebugEvent::ViewerSpawn {
                         viewer_pid: pid,
                         file: path,
@@ -1036,6 +1091,7 @@ impl ViewerProcess for Win32 {
     }
 
     fn close(&mut self) -> Delivery {
+        self.focus_on_ready = None;
         match win_instance::our_viewer_window() {
             Some(hwnd) => {
                 win_instance::close(hwnd);
@@ -1053,6 +1109,7 @@ impl ViewerProcess for Win32 {
     }
 
     fn forget(&mut self) {
+        self.focus_on_ready = None;
         if let Some(w) = self.viewer.take() {
             w.close();
         }
