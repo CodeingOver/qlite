@@ -263,6 +263,7 @@ pub fn run(args: ViewerArgs, settings: Settings) {
     let start = start_time();
     set_trace(args.trace);
     trace(&format!("start {}", args.file.display()));
+    super::open_file::set_editor(settings.editor.clone());
 
     // Held until exit, so the Helper and later Viewers know a Preview is open or opening.
     let (mutex, another) = win_instance::claim(handover::VIEWER_MUTEX);
@@ -424,9 +425,10 @@ unsafe fn set_title(hwnd: HWND) {
             let path = v.shown.path();
             let offered = !v.bench && super::open_file::offered(path);
             let edit = offered && v.shown.preview().document().edit_offered();
+            let editor = v.settings.editor.as_deref().and_then(qlite::open_file::editor_name).map(str::to_string);
             let name = v.shown.title().to_string();
             v.shown.preview_mut().set_title(&name, offered);
-            v.shown.preview_mut().set_edit(edit);
+            v.shown.preview_mut().set_edit(edit, editor.as_deref());
         }
     });
     let Some(title) = STATE.with(|s| s.borrow().as_ref().map(|v| v.shown.window_title())) else { return };

@@ -499,6 +499,7 @@ fn every_setting_round_trips_through_its_edit() {
     s.tray_icon = false;
     s.always_on_top = false;
     s.close_on_blur = true;
+    s.editor = Some(r"C:\Program Files\Notepad++\notepad++.exe".to_string());
     s.update_check = false;
     s.update_channel = qlite::update::Channel::Test;
     s.window = Some(LEFT);
@@ -926,4 +927,45 @@ fn window_and_tray_flags_default_parse_and_round_trip() {
     assert!(bad.settings.tray_icon);
     assert!(bad.settings.always_on_top);
     assert!(!bad.settings.close_on_blur);
+}
+
+#[test]
+fn custom_editor_setting_round_trips_and_rejects_unsafe_values() {
+    let d = Settings::parse(DEFAULT_FILE);
+    assert_eq!(d.settings.editor, None);
+
+    // Escaped TOML basic string, single-quoted TOML literal string, and hand-typed Windows path.
+    let escaped = Settings::parse("[view]\neditor = \"C:\\\\Program Files\\\\Notepad++\\\\notepad++.exe\" # my editor\n");
+    assert!(escaped.problems.is_empty(), "{:?}", escaped.problems);
+    assert_eq!(escaped.settings.editor.as_deref(), Some(r"C:\Program Files\Notepad++\notepad++.exe"));
+
+    let literal = Settings::parse("[view]\neditor = 'C:\\Users\\Nam\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'\n");
+    assert!(literal.problems.is_empty(), "{:?}", literal.problems);
+    assert_eq!(literal.settings.editor.as_deref(), Some(r"C:\Users\Nam\AppData\Local\Programs\Microsoft VS Code\Code.exe"));
+
+    let hand = Settings::parse("[view]\neditor = \"C:\\Tools\\Notepad3\\Notepad3.exe\"\n");
+    assert!(hand.problems.is_empty(), "{:?}", hand.problems);
+    assert_eq!(hand.settings.editor.as_deref(), Some(r"C:\Tools\Notepad3\Notepad3.exe"));
+
+    // Round-trip save -> parse keeps backslashes valid TOML.
+    let mut next = Settings::default();
+    next.editor = Some(r"C:\Users\Nam\AppData\Local\Programs\Microsoft VS Code\Code.exe".into());
+    let saved = rewrite(DEFAULT_FILE, &next);
+    assert!(saved.contains(r#"editor = "C:\\Users\\Nam\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe""#));
+    let back = Settings::parse(&saved);
+    assert!(back.problems.is_empty(), "{:?}", back.problems);
+    assert_eq!(back.settings.editor, next.editor);
+
+    // Unsafe values fall back to None (Notepad) and report a problem.
+    for bad in [
+        "[view]\neditor = \"notepad.exe\"\n",
+        "[view]\neditor = \"C:\\\\Users\\\\Nam\\\\bin\\\\code.cmd\"\n",
+        "[view]\neditor = \"\\\\\\\\server\\\\share\\\\editor.exe\"\n",
+        "[view]\neditor = \"C:\\\\Tools\\\\..\\\\evil.exe\"\n",
+        "[view]\neditor = not_quoted\n",
+    ] {
+        let loaded = Settings::parse(bad);
+        assert_eq!(loaded.settings.editor, None, "{bad}");
+        assert_eq!(loaded.problems.len(), 1, "{bad}: {:?}", loaded.problems);
+    }
 }

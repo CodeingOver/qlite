@@ -237,6 +237,9 @@ tray_icon = true
 always_on_top = true
 # Close the live Preview when you click outside it (pinned windows stay open).
 close_on_blur = false
+# Program opened by Edit (E) on text files (full path to a local .exe, such as Notepad++
+# or VS Code's Code.exe). Empty uses Windows Notepad.
+editor = ""
 
 [wheel_turns_pages]
 # true: one mouse wheel notch goes to the next or previous page, as Page Down does in Fit.
@@ -385,6 +388,8 @@ pub struct Settings {
     pub always_on_top: bool,
     /// Whether the live Preview closes when clicking outside it.
     pub close_on_blur: bool,
+    /// Full path to a local `.exe` opened by Edit (E) on text files; `None` uses Windows Notepad.
+    pub editor: Option<String>,
     /// Whether audio and video start playing as soon as they open.
     pub autoplay: bool,
     /// How loud audio and video play, 0 to [`MAX_VOLUME`].
@@ -426,6 +431,7 @@ impl Default for Settings {
             tray_icon: true,
             always_on_top: true,
             close_on_blur: false,
+            editor: None,
             autoplay: true,
             volume: MAX_VOLUME,
             program_hash: false,
@@ -695,6 +701,51 @@ fn quoted(v: &str) -> String {
     format!("\"{v}\"")
 }
 
+/// Escapes backslashes and quotes for a TOML basic string.
+fn write_toml_string(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('"');
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Reads a quoted TOML string (`"..."` with `\\`/`\"` unescaping, or literal `'...'`). Also
+/// tolerates hand-typed single backslashes inside `"..."` (common for Windows paths).
+fn parse_toml_string(v: &str) -> Option<String> {
+    let v = v.trim();
+    if let Some(inner) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then(|| inner.to_string());
+    }
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+        } else if c == '"' {
+            return None;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 /// A true/false setting held in one field of [`Settings`].
 macro_rules! flag {
     ($section:literal, $key:literal, $field:ident) => {
@@ -762,6 +813,23 @@ const FIELDS: &[Field] = &[
     flag!("view", "tray_icon", tray_icon),
     flag!("view", "always_on_top", always_on_top),
     flag!("view", "close_on_blur", close_on_blur),
+    Field {
+        section: "view",
+        keys: Keys::One("editor"),
+        write: |s, _| write_toml_string(s.editor.as_deref().unwrap_or("")),
+        read: |s, _, v| {
+            let raw = parse_toml_string(v).ok_or_else(|| "should be a quoted path to a local .exe (or \"\" for Notepad)".to_string())?;
+            if raw.trim().is_empty() {
+                s.editor = None;
+                return Ok(());
+            }
+            s.editor = Some(
+                crate::open_file::valid_editor(&raw)
+                    .ok_or_else(|| "should be a full path to a local .exe (not .bat/.cmd or a network path)".to_string())?,
+            );
+            Ok(())
+        },
+    },
     Field {
         section: "wheel_turns_pages",
         keys: Keys::PageWheels,
@@ -1687,14 +1755,31 @@ fn header(line: &str) -> Option<&str> {
     line.strip_prefix('[')?.strip_suffix(']').map(str::trim)
 }
 
-/// The line without a trailing `# comment` (a `#` inside a quoted string is kept).
+/// The line without a trailing `# comment` (a `#` inside a single- or double-quoted string is kept).
 fn strip_comment(line: &str) -> &str {
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '#' if !quoted => return &line[..i],
-            _ => {}
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            _ => match c {
+                '"' | '\'' => quote = Some(c),
+                '#' => return &line[..i],
+                _ => {}
+            },
         }
     }
     line

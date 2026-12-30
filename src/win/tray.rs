@@ -279,6 +279,22 @@ pub fn open_in_notepad(path: &Path) {
     let _ = Command::new(notepad).arg(super::package::real_path(path)).spawn();
 }
 
+/// Opens `path` in the configured custom text editor (a validated local `.exe`), falling back
+/// to `System32\notepad.exe` when unset, invalid, missing, or unable to start.
+pub fn open_in_editor(editor: Option<&str>, path: &Path) {
+    let target = super::package::real_path(path);
+    if let Some(exe) = editor.and_then(qlite::open_file::valid_editor) {
+        let exe_path = Path::new(&exe);
+        if exe_path.is_file() {
+            let _spawning = super::low_spawn::spawn_lock();
+            if Command::new(exe_path).arg(&target).spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    open_in_notepad(path);
+}
+
 /// Whether QuickLook is running in this session (other users' copies on a Shared host don't
 /// react to our Space, so they don't count).
 pub fn quicklook_running() -> bool {

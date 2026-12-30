@@ -2,7 +2,7 @@
 //! opens the file only if it handed that Viewer that very file and Windows doesn't count its
 //! type as dangerous.
 
-use std::path::Path;
+use std::{path::Path, sync::Mutex};
 
 use qlite::open_file::{self, OpenRequest, EDIT_IN_NOTEPAD, OPEN_FILE};
 use windows::{
@@ -18,6 +18,20 @@ use windows::{
     },
 };
 
+/// Configured custom text editor (`[view] editor`) held by the Helper (or standalone Viewer).
+/// Never taken from a sandboxed Viewer's IPC payload.
+static EDITOR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Updates the custom text editor path from settings (`None` uses Windows Notepad).
+pub fn set_editor(editor: Option<String>) {
+    let valid = editor.and_then(|e| open_file::valid_editor(&e));
+    *EDITOR.lock().unwrap_or_else(|p| p.into_inner()) = valid;
+}
+
+fn configured_editor() -> Option<String> {
+    EDITOR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Whether the title bar offers Open for `path`.
 pub fn offered(path: &Path) -> bool {
     open_file::offered(path)
@@ -29,7 +43,7 @@ pub fn ask(hwnd: HWND, path: &Path) -> bool {
     ask_tag(hwnd, path, OPEN_FILE, spawn_open)
 }
 
-/// The Viewer: asks the Helper to open text file `path` in Notepad.
+/// The Viewer: asks the Helper to open text file `path` in the configured text editor.
 pub fn ask_edit(hwnd: HWND, path: &Path) -> bool {
     ask_tag(hwnd, path, EDIT_IN_NOTEPAD, spawn_edit)
 }
@@ -68,8 +82,8 @@ pub fn requested(req: OpenRequest) -> bool {
     spawn_open(req.path)
 }
 
-/// The Helper got [`EDIT_IN_NOTEPAD`] (spelling checked): opens `req.path` in Notepad if
-/// `req.hwnd` is a Preview of ours that it handed `req.path`.
+/// The Helper got [`EDIT_IN_NOTEPAD`] (spelling checked): opens `req.path` in the configured
+/// text editor (or Notepad by default) if `req.hwnd` is a Preview of ours that it handed `req.path`.
 pub fn requested_edit(req: OpenRequest) -> bool {
     let Some(pid) = super::copy_out::our_preview(HWND(req.hwnd as *mut _)) else { return false };
     if !super::copy_out::shows(pid, &req.path) {
@@ -78,14 +92,15 @@ pub fn requested_edit(req: OpenRequest) -> bool {
     spawn_edit(req.path)
 }
 
-/// Opens `path` in `System32\notepad.exe` on a background thread after refusing directories
-/// and dangerous extensions.
+/// Opens `path` in the configured editor (falling back to `System32\notepad.exe`) on a
+/// background thread after refusing directories and dangerous extensions.
 fn spawn_edit(path: std::path::PathBuf) -> bool {
     if !open_file::offered(&path) {
         return false;
     }
+    let editor = configured_editor();
     std::thread::Builder::new()
-        .name("edit-notepad".into())
+        .name("edit-text".into())
         .stack_size(256 << 10)
         .spawn(move || unsafe {
             let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
@@ -103,7 +118,7 @@ fn spawn_edit(path: std::path::PathBuf) -> bool {
                     return;
                 }
             }
-            super::tray::open_in_notepad(&path);
+            super::tray::open_in_editor(editor.as_deref(), &path);
         })
         .is_ok()
 }

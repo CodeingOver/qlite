@@ -83,6 +83,50 @@ pub fn parse(data: &str) -> Option<OpenRequest> {
     offered(&path).then_some(OpenRequest { hwnd, path })
 }
 
+/// Validates and normalizes a configured custom text editor path: must be an absolute path on
+/// a local drive ending in `.exe` (no UNC/network shares, relative names, scripts like
+/// `.bat`/`.cmd`, alternate data streams, `..` segments, quotes, or control characters).
+pub fn valid_editor(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'"') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    let norm = trimmed.replace('/', "\\");
+    let b = norm.as_bytes();
+    if b.len() <= 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let rest = &norm[3..];
+    if rest.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split('\\').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return None;
+    }
+    let leaf = *parts.last()?;
+    if leaf.ends_with(['.', ' ']) {
+        return None;
+    }
+    let (stem, ext) = leaf.rsplit_once('.')?;
+    if stem.is_empty() || !ext.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Short display name of a configured editor path (its file stem without `.exe`), e.g.
+/// `C:\Program Files\Notepad++\notepad++.exe` -> `Some("notepad++")`.
+pub fn editor_name(path: &str) -> Option<&str> {
+    let trimmed = path.trim().trim_end_matches(['\\', '/']);
+    let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let (stem, ext) = leaf.rsplit_once('.')?;
+    (!stem.is_empty() && ext.eq_ignore_ascii_case("exe")).then_some(stem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +182,41 @@ mod tests {
             assert!(!editable_kind(no), "{no}");
         }
         assert_ne!(EDIT_IN_NOTEPAD, OPEN_FILE);
+    }
+
+    #[test]
+    fn custom_editor_accepts_local_exe_and_refuses_unsafe_paths() {
+        assert_eq!(
+            valid_editor(r"C:\Program Files\Notepad++\notepad++.exe").as_deref(),
+            Some(r"C:\Program Files\Notepad++\notepad++.exe")
+        );
+        assert_eq!(
+            valid_editor("C:/Users/me/AppData/Local/Programs/Microsoft VS Code/Code.EXE").as_deref(),
+            Some(r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.EXE")
+        );
+        assert_eq!(editor_name(r"C:\Program Files\Notepad++\notepad++.exe"), Some("notepad++"));
+        assert_eq!(editor_name(r"C:\Programs\VS Code\Code.exe"), Some("Code"));
+        for bad in [
+            "",
+            "   ",
+            "notepad.exe",
+            r"bin\code.exe",
+            r"C:\Users\me\bin\code.cmd",
+            r"C:\tools\edit.bat",
+            r"C:\tools\edit.ps1",
+            r"C:\tools\edit.lnk",
+            r"\\server\share\editor.exe",
+            r"\\?\C:\Windows\notepad.exe",
+            r"\\.\C:\Windows\notepad.exe",
+            r"C:\tools\..\evil.exe",
+            r"C:\tools\\evil.exe",
+            r"C:\tools\edit.exe:$DATA",
+            r"C:\tools\edit.exe.",
+            r"C:\tools\.exe",
+            "C:\\tools\\edit.exe\n",
+            "C:\\tools\\\"edit\".exe",
+        ] {
+            assert_eq!(valid_editor(bad), None, "should refuse {bad:?}");
+        }
     }
 }

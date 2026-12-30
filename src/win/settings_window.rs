@@ -37,12 +37,14 @@ use windows::{
         },
         System::{
             ApplicationInstallationAndServicing::{ActivateActCtx, CreateActCtxW, ACTCTXW},
+            Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
             LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         },
         UI::{
             Controls::{INITCOMMONCONTROLSEX, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, NMHDR, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi},
             Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB},
+            Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH},
             WindowsAndMessaging::*,
         },
     },
@@ -60,7 +62,7 @@ const PAGE_CLASS: PCWSTR = w!("qlite_settings_page");
 
 /// The window's client size, in 96-DPI pixels.
 const CLIENT_W: i32 = 500;
-const CLIENT_H: i32 = 652;
+const CLIENT_H: i32 = 714;
 
 // Control ids.
 const ID_TAB: i32 = 100;
@@ -76,6 +78,11 @@ const ID_STARTUP: i32 = 140;
 const ID_ONTOP: i32 = 141;
 const ID_CLOSEBLUR: i32 = 142;
 const ID_TRAYICON: i32 = 143;
+const ID_EDITOR: i32 = 144;
+const ID_EDITORBROWSE: i32 = 145;
+const ID_EDITORRESET: i32 = 146;
+/// Administrator's window: the custom text editor back to each user's choice.
+const ID_EDITORFREE: i32 = 147;
 // The type checkboxes have a range of their own, roomy enough for types still to come.
 const ID_TYPE: i32 = 300; // .. ID_TYPE_END
 const ID_TYPE_END: i32 = 360;
@@ -160,6 +167,7 @@ const MANAGED: &str = "Updates are managed by your administrator.";
 
 const KEY_HINT: &str = "Click the box, then press a key such as Ctrl+Space or F3.";
 const KEY_LISTENING: &str = "Press the key or combination you want (Tab leaves the box).";
+const EDITOR_DEFAULT_LABEL: &str = "Windows Notepad (default)";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ink {
@@ -186,6 +194,8 @@ struct State {
     everyone_starts: bool,
     /// The key in the key box.
     key: Hotkey,
+    /// The custom text editor path in the editor box (`None` = Windows Notepad).
+    editor: Option<String>,
     /// Debug mode as the user set it; shown ticked regardless while a file manager is on.
     debug: bool,
     /// The window placement to keep (None once "Forget" is pressed).
@@ -214,6 +224,8 @@ struct Admin {
     before: AdminFile,
     /// The key box shows "Users choose".
     key_free: bool,
+    /// The editor box shows "Users choose".
+    editor_free: bool,
     /// Each tab's "Lock this tab" as it was filled: one left as it was keeps whatever that
     /// tab's sections were (a hand-written file may lock only some of them).
     lock_shown: [bool; 5],
@@ -310,6 +322,7 @@ pub fn run(updated_from: Option<&str>) {
             admin: None,
             path,
             key: saved.preview_key,
+            editor: saved.editor.clone(),
             debug: saved.debug,
             window: saved.window,
             saved,
@@ -558,13 +571,24 @@ unsafe fn build(hinst: HINSTANCE) {
     check(general, ID_ONTOP, "Keep Preview always on top", (22, 400, 428, 22));
     check(general, ID_CLOSEBLUR, "Close Preview when clicking outside", (22, 424, 428, 22));
     check(general, ID_TRAYICON, "Show icon in system tray (re-run qlite.exe for Settings)", (22, 448, 428, 22));
+    group(general, "Text editor (E)", (8, 480, 452, 58));
+    if admin {
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (22, 502, 186, 24), Ink::Normal);
+        button(general, ID_EDITORBROWSE, "Browse...", (214, 501, 70, 26));
+        button(general, ID_EDITORRESET, "Notepad", (288, 501, 66, 26));
+        button(general, ID_EDITORFREE, USERS_CHOOSE, (358, 501, 90, 26));
+    } else {
+        add(general, EDIT, "", (ES_READONLY | ES_AUTOHSCROLL) as u32 | WS_TABSTOP.0, WS_EX_CLIENTEDGE, ID_EDITOR, (22, 502, 260, 24), Ink::Normal);
+        button(general, ID_EDITORBROWSE, "Browse...", (290, 501, 76, 26));
+        button(general, ID_EDITORRESET, "Default", (372, 501, 74, 26));
+    }
     if admin {
         // Starting for everyone is the administrator's window's own box.
     } else if super::package::packaged() {
         // A Store install starts through its startup task, switched in Windows' Settings.
-        button(general, ID_STARTUP, "Start with Windows...", (10, 482, 180, 28));
+        button(general, ID_STARTUP, "Start with Windows...", (10, 546, 180, 28));
     } else {
-        check(general, ID_STARTUP, "Start qlite with Windows", (10, 484, 300, 22));
+        check(general, ID_STARTUP, "Start qlite with Windows", (10, 548, 300, 22));
     }
 
     // File types. Rows of 22 px keep the buttons and the autoplay box on the page with 16 rows.
@@ -690,7 +714,7 @@ unsafe fn build(hinst: HINSTANCE) {
         );
 
         for page in 0..4 {
-            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 520, 440, 20));
+            note([general, types, apps, advanced][page], ID_ADMINNOTE + page as i32, "", (10, 582, 440, 20));
         }
     }
 
@@ -765,9 +789,12 @@ fn set_text(hwnd: HWND, text: &str) {
 }
 
 fn text_of(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).clamp(0, 2048) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
 }
 
 /// Enables or disables a control; one the administrator's file sets stays disabled.
@@ -804,6 +831,9 @@ fn setting_controls() -> Vec<(i32, usize, &'static str, &'static str)> {
     all.push((ID_ONTOP, 0, "view", "always_on_top"));
     all.push((ID_CLOSEBLUR, 0, "view", "close_on_blur"));
     all.push((ID_TRAYICON, 0, "view", "tray_icon"));
+    all.push((ID_EDITOR, 0, "view", "editor"));
+    all.push((ID_EDITORBROWSE, 0, "view", "editor"));
+    all.push((ID_EDITORRESET, 0, "view", "editor"));
     all.push((ID_AUTOPLAY, 1, "media", "autoplay"));
     all.extend(opt_in_apps().enumerate().filter_map(|(i, m)| spec(m).setting.map(|k| (ID_APP + i as i32, 2, "apps", k))));
     all.extend([
@@ -845,6 +875,15 @@ fn apply_locks() {
     }
 }
 
+/// What the text editor box shows for the current state.
+fn editor_label() -> String {
+    match with(|s| (s.editor.clone(), s.admin.as_ref().is_some_and(|a| a.editor_free))) {
+        Some((_, true)) => USERS_CHOOSE.to_string(),
+        Some((Some(path), false)) => path,
+        _ => EDITOR_DEFAULT_LABEL.to_string(),
+    }
+}
+
 /// Puts the settings into the controls.
 fn fill() {
     if is_admin() {
@@ -853,6 +892,7 @@ fn fill() {
     }
     let Some((saved, startup, everyone, key, debug, window)) = with(|s| {
         s.loading = true;
+        s.editor = s.saved.editor.clone();
         (s.saved.clone(), s.startup_saved, s.everyone_starts, s.key, s.debug, s.window)
     }) else {
         return;
@@ -886,6 +926,7 @@ fn fill() {
     set_check(ID_ONTOP, saved.always_on_top);
     set_check(ID_CLOSEBLUR, saved.close_on_blur);
     set_check(ID_TRAYICON, saved.tray_icon);
+    set_text(item(ID_EDITOR), &editor_label());
     set_text(item(ID_ROWS), &saved.max_rows.to_string());
     set_text(item(ID_COLS), &saved.max_cols.to_string());
     set_check(ID_SANDBOX, saved.sandbox);
@@ -927,6 +968,7 @@ fn refresh() {
     );
     enable(ID_SPACE, copy_path);
     enable(ID_VIRUSTOTAL, checked(ID_HASH));
+    enable(ID_EDITORRESET, with(|s| s.editor.is_some()).unwrap_or(false));
     let sandbox = checked(ID_SANDBOX);
     let only = checked(ID_CONTAINERONLY);
     // Whether a Viewer could start in the AppContainer from this copy (its files' rights;
@@ -985,6 +1027,7 @@ fn gather() -> Result<(Settings, bool), (usize, &'static str)> {
     let mut s = with(|st| {
         let mut s = st.saved.clone();
         s.preview_key = st.key;
+        s.editor = st.editor.clone();
         s.debug = st.debug;
         s.window = st.window;
         s
@@ -1310,6 +1353,48 @@ fn command(hwnd: HWND, id: i32, code: u32) {
             key_note(KEY_HINT, false);
             changed();
         }
+        ID_EDITORBROWSE => {
+            if let Some(picked) = pick_editor(hwnd) {
+                let text = picked.to_string_lossy();
+                match qlite::open_file::valid_editor(&text) {
+                    Some(valid) => {
+                        with(|s| {
+                            s.editor = Some(valid);
+                            if let Some(a) = s.admin.as_mut() {
+                                a.editor_free = false;
+                            }
+                        });
+                        set_text(item(ID_EDITOR), &editor_label());
+                        changed();
+                    }
+                    None => {
+                        message(
+                            hwnd,
+                            "Choose a local .exe program (for example Notepad++ or VS Code's Code.exe), not a network path or script.",
+                        );
+                    }
+                }
+            }
+        }
+        ID_EDITORRESET => {
+            with(|s| {
+                s.editor = None;
+                if let Some(a) = s.admin.as_mut() {
+                    a.editor_free = false;
+                }
+            });
+            set_text(item(ID_EDITOR), &editor_label());
+            changed();
+        }
+        ID_EDITORFREE => {
+            with(|s| {
+                if let Some(a) = s.admin.as_mut() {
+                    a.editor_free = true;
+                }
+            });
+            set_text(item(ID_EDITOR), &editor_label());
+            changed();
+        }
         ID_ALL | ID_NONE => {
             for i in 0..SWITCHES.len() as i32 {
                 if unsafe { IsWindowEnabled(item(ID_TYPE + i)).as_bool() } {
@@ -1331,6 +1416,26 @@ fn command(hwnd: HWND, id: i32, code: u32) {
         _ if (ID_VIEW..ID_VIEW + 4).contains(&id) && code == CBN_SELCHANGE => changed(),
         _ if code == BN_CLICKED && id != ID_TAB && id >= ID_THEME => changed(),
         _ => {}
+    }
+}
+
+/// Asks the user for a local `.exe` program to use as the Edit (E) text editor.
+fn pick_editor(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let types = [COMDLG_FILTERSPEC { pszName: w!("Programs (*.exe)"), pszSpec: w!("*.exe") }];
+        let _ = dialog.SetFileTypes(&types);
+        let _ = dialog.SetTitle(w!("Choose text editor (.exe)"));
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(name.0 as *const _));
+        path
     }
 }
 
@@ -1638,6 +1743,7 @@ pub fn run_admin() {
         let state = State {
             path: Some(path),
             key: saved.preview_key,
+            editor: saved.editor.clone(),
             debug: saved.debug,
             window: None,
             saved,
@@ -1654,7 +1760,7 @@ pub fn run_admin() {
             about: About { latest: None, busy: Busy::Idle, packaged: false, cant_update: false, updated_from: None, managed: false, for_everyone: false },
             locked_ids: Vec::new(),
             locked: Vec::new(),
-            admin: Some(Admin { before, key_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),
+            admin: Some(Admin { before, key_free: false, editor_free: false, lock_shown: [false; 5], lock_now: [false; 5], page: 0 }),
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
         build(hinst);
@@ -1714,11 +1820,14 @@ fn admin_fill() {
     let v = &before.settings;
     let on = |section: &str, key: &str, value: bool| before.sets(section, key).then_some(value);
     with(|s| {
+        s.editor = before.settings.editor.clone();
         if let Some(a) = s.admin.as_mut() {
             a.key_free = !before.sets("keys", "preview");
+            a.editor_free = !before.sets("view", "editor");
         }
     });
     set_text(item(ID_KEYBOX), &key_label());
+    set_text(item(ID_EDITOR), &editor_label());
     let theme = if before.sets("view", "theme") { [Choice::System, Choice::Light, Choice::Dark].iter().position(|c| *c == v.theme).unwrap_or(0) } else { 3 };
     for i in 0..4 {
         set_check(ID_THEME + i as i32, i == theme);
@@ -1799,8 +1908,11 @@ fn admin_refresh() {
 
 /// The file as the controls show it. Err names the problem (and the tab it is on).
 fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
-    let (before, key, key_free, lock_shown, lock_now) =
-        with(|s| s.admin.as_ref().map(|a| (a.before.clone(), s.key, a.key_free, a.lock_shown, a.lock_now))).flatten().ok_or((0, ""))?;
+    let (before, key, key_free, editor, editor_free, lock_shown, lock_now) = with(|s| {
+        s.admin.as_ref().map(|a| (a.before.clone(), s.key, a.key_free, s.editor.clone(), a.editor_free, a.lock_shown, a.lock_now))
+    })
+    .flatten()
+    .ok_or((0, ""))?;
     let mut s = before.settings.clone();
     let shown = shown_keys();
     // Keys this window doesn't show stay as the file has them.
@@ -1813,6 +1925,10 @@ fn admin_gather() -> Result<AdminFile, (usize, &'static str)> {
     if !key_free {
         s.preview_key = key;
         take(("keys", "preview"), true);
+    }
+    if !editor_free {
+        s.editor = editor;
+        take(("view", "editor"), true);
     }
     if let Some(i) = (0..3).find(|i| checked(ID_THEME + i)) {
         s.theme = [Choice::System, Choice::Light, Choice::Dark][i as usize];

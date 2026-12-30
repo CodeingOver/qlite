@@ -100,8 +100,10 @@ pub struct Preview {
     title: String,
     /// Whether the title bar offers Open (in the file's default app).
     open: bool,
-    /// Whether the title bar offers Edit in Notepad.
+    /// Whether the title bar offers Edit on text files.
     edit: bool,
+    /// Short name of the configured custom text editor (`None` means Windows Notepad).
+    editor_name: Option<String>,
     /// The title bar as last drawn.
     title_bar: TitleBar,
     /// Whether paged documents show page thumbnails (the setting, or T).
@@ -159,6 +161,7 @@ impl Preview {
             title: String::new(),
             open: false,
             edit: false,
+            editor_name: None,
             title_bar: TitleBar::default(),
             thumbnails: false,
             strip: Strip::default(),
@@ -363,9 +366,11 @@ impl Preview {
         self.open = open;
     }
 
-    /// Whether the title bar offers Edit in Notepad for the shown file.
-    pub fn set_edit(&mut self, edit: bool) {
+    /// Whether the title bar offers Edit for the shown file, and the configured editor's short
+    /// name (`None` means Windows Notepad).
+    pub fn set_edit(&mut self, edit: bool, editor_name: Option<&str>) {
         self.edit = edit;
+        self.editor_name = editor_name.map(str::to_string);
     }
 
     /// True if content point (`x`, `y`) is on a button of the title bar (the window lets
@@ -915,6 +920,7 @@ impl Preview {
                 protection: self.protection.as_ref(),
                 open: self.open,
                 edit: self.edit,
+                editor_name: self.editor_name.as_deref(),
                 hover,
             };
             self.title_bar = TitleBar::draw(&mut frame, &self.vp, -strip_w, caption, &content, measure);
