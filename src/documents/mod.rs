@@ -285,6 +285,50 @@ pub trait Document {
     fn servers_answered(&mut self, _ask: u32, _yes: bool) -> bool {
         false
     }
+
+    /// Real on-disk path of an inner item currently previewed (e.g. a file or subfolder inside a
+    /// previewed folder), or `None` when viewing the root document or a temporary archive copy.
+    fn active_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Breadcrumb suffix for the title bar when viewing an inner file or subfolder (e.g.
+    /// `"0.jpg"` or `"Chap 1 › 0.jpg"`).
+    fn active_breadcrumb(&self) -> Option<String> {
+        None
+    }
+
+    /// True while viewing a nested item or drilled-down subfolder inside this document.
+    fn is_inside(&self) -> bool {
+        false
+    }
+
+    /// Steps to the previous (`delta < 0`) or next (`delta > 0`) sibling file when previewing a
+    /// file inside a listing. Returns the new viewport on success.
+    fn step_inside(&mut self, _delta: isize, _vp: &Viewport) -> Option<Viewport> {
+        None
+    }
+
+    /// Steps back one level (inner file -> listing, or grid subfolder -> parent folder),
+    /// restoring the saved viewport. Returns `None` at the root level.
+    fn go_back(&mut self) -> Option<Viewport> {
+        None
+    }
+
+    /// Sets thumbnail grid mode on folder listings. Returns true if the mode changed.
+    fn set_grid(&mut self, _on: bool) -> bool {
+        false
+    }
+
+    /// Toggles thumbnail grid mode on folder listings, returning the new state to persist.
+    fn toggle_grid(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Returns a grid-mode change made by clicking the listing's List/Grid toggle, if any.
+    fn take_grid_change(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// Settings a document needs when it opens. Filled from the settings file by the Viewer.
@@ -329,11 +373,13 @@ pub struct OpenContext {
     /// "Show all" was clicked on this file: the caps that keep a preview fast (a sheet's row
     /// cap, a calendar's first events) give way to much higher ceilings. For that preview only.
     pub show_all: bool,
+    /// Whether folder previews open in thumbnail grid mode (`[view] folder_grid`).
+    pub folder_grid: bool,
 }
 
 impl Default for OpenContext {
     fn default() -> Self {
-        OpenContext { max_rows: 5_000, max_cols: 60, pdfium: None, types: crate::settings::TypeSet::default(), copy_files: false, mapped: Cell::new(false), embedded_rows: None, autoplay: true, volume: 100, program_hash: false, virustotal: false, trusted_servers: Vec::new(), host: Host::THREADS, show_all: false }
+        OpenContext { max_rows: 5_000, max_cols: 60, pdfium: None, types: crate::settings::TypeSet::default(), copy_files: false, mapped: Cell::new(false), embedded_rows: None, autoplay: true, volume: 100, program_hash: false, virustotal: false, trusted_servers: Vec::new(), host: Host::THREADS, show_all: false, folder_grid: false }
     }
 }
 

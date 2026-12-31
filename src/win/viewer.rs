@@ -422,9 +422,9 @@ fn log_open(swap: bool, shown: &ShownFile, opening: Instant, failed: bool) {
 unsafe fn set_title(hwnd: HWND) {
     STATE.with(|s| {
         if let Some(v) = s.borrow_mut().as_mut() {
-            let path = v.shown.path();
-            let open = !v.bench && super::open_file::offered(path);
-            let edit_ok = !v.bench && super::open_file::edit_offered(path);
+            let path = v.shown.active_path().into_owned();
+            let open = !v.bench && super::open_file::offered(&path);
+            let edit_ok = !v.bench && super::open_file::edit_offered(&path);
             let doc = v.shown.preview().document();
             let (edit, hint) = if edit_ok && doc.edit_offered() {
                 let h = v.settings.editor.as_deref().and_then(qlite::open_file::editor_name).map(|n| format!("Edit in {n} (E)"));
@@ -437,7 +437,7 @@ unsafe fn set_title(hwnd: HWND) {
             } else {
                 (false, None)
             };
-            let name = v.shown.title().to_string();
+            let name = v.shown.display_title();
             v.shown.preview_mut().set_title(&name, open);
             v.shown.preview_mut().set_edit(edit, hint.as_deref());
         }
@@ -594,12 +594,39 @@ fn save_volume_change() {
     super::settings_save::save(Change::Volume(volume));
 }
 
+/// Applies the saved Fill/Fit and page-wheel preferences to the currently active document
+/// (including files opened inside a folder or archive listing).
+fn sync_view_mode(v: &mut Viewer) {
+    if let Some(key) = v.shown.preview().document().view_key() {
+        v.shown.preview_mut().set_mode(v.settings.view_mode(key));
+        v.shown.preview_mut().set_page_wheel(v.settings.wheel_turns_pages(key));
+    } else {
+        v.shown.preview_mut().set_page_wheel(false);
+    }
+}
+
+/// Persists a List / Grid switch triggered by clicking the folder header toggle.
+fn save_grid_change() {
+    let change = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        let on = v.shown.preview_mut().take_grid_change()?;
+        v.settings.folder_grid = on;
+        v.shown.set_folder_grid(on);
+        (!v.bench).then_some(on)
+    });
+    let Some(on) = change else { return };
+    trace(&format!("folder_grid = {on}"));
+    super::settings_save::save(Change::FolderGrid(on));
+}
+
 /// The title bar's Open (or Q): the file in its default app. The live Preview closes, as the
 /// app opens under this topmost window; a pinned one stays, as the user asked it to.
 fn open_in_app(hwnd: HWND) {
     let Some((path, pinned)) = STATE.with(|s| {
         s.borrow().as_ref().and_then(|v| {
-            (!v.bench && super::open_file::offered(v.shown.path())).then(|| (v.shown.path().to_path_buf(), v.shown.pinned()))
+            let path = v.shown.active_path().into_owned();
+            (!v.bench && super::open_file::offered(&path)).then(|| (path, v.shown.pinned()))
         })
     }) else {
         return;
@@ -615,11 +642,12 @@ fn open_in_app(hwnd: HWND) {
 fn edit_in_notepad(hwnd: HWND) {
     let Some((path, pinned, on_top)) = STATE.with(|s| {
         s.borrow().as_ref().and_then(|v| {
+            let path = v.shown.active_path().into_owned();
             let doc = v.shown.preview().document();
             let can_edit = !v.bench
-                && super::open_file::edit_offered(v.shown.path())
+                && super::open_file::edit_offered(&path)
                 && (doc.edit_offered() || (doc.kind() == "folder" && v.settings.folder_editor.is_some()));
-            can_edit.then(|| (v.shown.path().to_path_buf(), v.shown.pinned(), v.settings.always_on_top))
+            can_edit.then(|| (path, v.shown.pinned(), v.settings.always_on_top))
         })
     }) else {
         return;
@@ -667,6 +695,67 @@ fn toggle_thumbnails(hwnd: HWND) {
     unsafe {
         let _ = InvalidateRect(hwnd, None, false);
     }
+}
+
+/// G: switches folder listings between List and thumbnail Grid, and saves the choice.
+fn toggle_folder_grid(hwnd: HWND) {
+    let change = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s.as_mut()?;
+        let on = v.shown.preview_mut().toggle_grid()?;
+        v.settings.folder_grid = on;
+        v.shown.set_folder_grid(on);
+        Some((on, v.bench))
+    });
+    let Some((on, bench)) = change else { return };
+    if !bench {
+        trace(&format!("folder_grid = {on}"));
+        super::settings_save::save(Change::FolderGrid(on));
+    }
+    unsafe {
+        set_title(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// Esc / Backspace: steps back one level inside a folder or archive listing.
+fn go_back(hwnd: HWND) -> bool {
+    let moved = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if !v.shown.preview_mut().go_back() {
+            return false;
+        }
+        sync_view_mode(v);
+        true
+    });
+    if moved {
+        unsafe {
+            set_title(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+    moved
+}
+
+/// Left / Right (or Alt+Left / Alt+Right) while previewing a file inside a folder or archive.
+fn step_inside(hwnd: HWND, delta: isize) -> bool {
+    let moved = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return false };
+        if !v.shown.preview_mut().step_inside(delta) {
+            return false;
+        }
+        sync_view_mode(v);
+        true
+    });
+    if moved {
+        unsafe {
+            set_title(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+    moved
 }
 
 /// F: switches between Fill and Fit.
@@ -775,10 +864,12 @@ fn reload(hwnd: HWND) {
             // the old one, so file access reaches for the new one.
             qlite::documents::file_access::refresh(v.shown.path());
             v.shown.reload();
+            sync_view_mode(v);
             log_open(true, &v.shown, opening, false);
         }
     });
     unsafe {
+        set_title(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -793,10 +884,12 @@ fn show_all(hwnd: HWND) {
             let opening = Instant::now();
             qlite::documents::file_access::refresh(v.shown.path());
             v.shown.show_all();
+            sync_view_mode(v);
             log_open(true, &v.shown, opening, false);
         }
     });
     unsafe {
+        set_title(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -1206,13 +1299,27 @@ fn zoom(hwnd: HWND, notches: i32, x: i32, y: i32) {
 /// else the document decides (an email's attachment name scrolls to that attachment, a grid
 /// selects the cell, or with `shift` extends the selection to it).
 fn click(hwnd: HWND, x: i32, y: i32, shift: bool) {
-    let switched = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().press(x, y, shift, &v.gdi)));
+    let (switched, changed_inner) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut() else { return (false, false) };
+        let before = v.shown.display_title();
+        let switched = v.shown.preview_mut().press(x, y, shift, &v.gdi);
+        let changed_inner = before != v.shown.display_title();
+        if changed_inner {
+            sync_view_mode(v);
+        }
+        (switched, changed_inner)
+    });
     save_view_change();
+    save_grid_change();
     if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().take_show_all())) {
         show_all(hwnd);
         return;
     }
-    if switched {
+    if changed_inner {
+        unsafe { set_title(hwnd) };
+    }
+    if switched || changed_inner {
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
         }
@@ -1321,7 +1428,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 use qlite::hotkey::Action;
                 match key_action(VIRTUAL_KEY(wparam.0 as u16)) {
                     Some(Action::PreviewKey) => close_on_preview_key(hwnd),
-                    Some(Action::Close) => dismiss(hwnd),
+                    Some(Action::Close) => {
+                        if !go_back(hwnd) {
+                            dismiss(hwnd);
+                        }
+                    }
+                    Some(Action::Back) => {
+                        go_back(hwnd);
+                    }
                     Some(Action::SelectAll) => {
                         if STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().select_all())) {
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1333,13 +1447,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Some(Action::EditInNotepad) => edit_in_notepad(hwnd),
                     Some(Action::ToggleView) => toggle_view(hwnd),
                     Some(Action::ToggleThumbnails) => toggle_thumbnails(hwnd),
+                    Some(Action::ToggleGrid) => toggle_folder_grid(hwnd),
                     Some(Action::Reload) => reload(hwnd),
                     Some(Action::Play(key)) => {
                         media_key(hwnd, key);
                     }
                     Some(Action::Move { play, nav }) => {
-                        if !play.is_some_and(|key| media_key(hwnd, key)) && !maybe_step_file(nav) {
-                            navigate(hwnd, nav);
+                        if play.is_some_and(|key| media_key(hwnd, key)) {
+                            // Audio/video consumed Left/Right to seek.
+                        } else {
+                            let (inside, can_x) = STATE.with(|s| {
+                                s.borrow().as_ref().map_or((false, false), |v| {
+                                    let p = v.shown.preview();
+                                    (p.is_inside(), p.can_scroll_x())
+                                })
+                            });
+                            let stepped_inside = matches!(nav, Nav::LineLeft | Nav::LineRight)
+                                && !can_x
+                                && step_inside(hwnd, if nav == Nav::LineLeft { -1 } else { 1 });
+                            if !stepped_inside {
+                                if inside {
+                                    navigate(hwnd, nav);
+                                } else if !maybe_step_file(nav) {
+                                    navigate(hwnd, nav);
+                                }
+                            }
                         }
                     }
                     None => {}
@@ -1351,7 +1483,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 close_on_preview_key(hwnd);
                 LRESULT(0)
             }
-            // Alt+Arrow always steps to the adjacent file in Explorer even on scrollable documents.
+            // Alt+Left/Right steps inner siblings first when inside a folder or archive;
+            // otherwise Alt+Arrow steps to the adjacent file in Explorer even on scrollable documents.
             WM_SYSKEYDOWN => {
                 let dir = match VIRTUAL_KEY(wparam.0 as u16) {
                     VK_LEFT => Some(handover::StepDir::Left),
@@ -1361,7 +1494,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     _ => None,
                 };
                 if let Some(dir) = dir {
-                    step_file(dir);
+                    let handled_inside = match dir {
+                        handover::StepDir::Left => {
+                            step_inside(hwnd, -1) || STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().is_inside()))
+                        }
+                        handover::StepDir::Right => {
+                            step_inside(hwnd, 1) || STATE.with(|s| s.borrow().as_ref().is_some_and(|v| v.shown.preview().is_inside()))
+                        }
+                        _ => false,
+                    };
+                    if !handled_inside {
+                        step_file(dir);
+                    }
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1387,9 +1531,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 SetCapture(hwnd);
                 if wparam.0 & MK_CONTROL != 0 {
                     // Ctrl+drag moves the content, even over text and cells.
-                    let repaint = STATE.with(|s| s.borrow_mut().as_mut().is_some_and(|v| v.shown.preview_mut().ctrl_press(x, y, &v.gdi)));
+                    let (repaint, changed_inner) = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let Some(v) = s.as_mut() else { return (false, false) };
+                        let before = v.shown.display_title();
+                        let repaint = v.shown.preview_mut().ctrl_press(x, y, &v.gdi);
+                        let changed_inner = before != v.shown.display_title();
+                        if changed_inner {
+                            sync_view_mode(v);
+                        }
+                        (repaint, changed_inner)
+                    });
                     save_view_change();
-                    if repaint {
+                    save_grid_change();
+                    if changed_inner {
+                        set_title(hwnd);
+                    }
+                    if repaint || changed_inner {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 } else {
@@ -1574,6 +1732,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Some((VIEW, Some(data))) => match data.to_str().and_then(handover::parse_push) {
                         Some(pushed) => {
                             let mut repaint = false;
+                            let mut update_title = false;
                             let mut set_top: Option<bool> = None;
                             STATE.with(|s| {
                                 if let Some(v) = s.borrow_mut().as_mut() {
@@ -1598,11 +1757,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                         handover::Pushed::CloseOnBlur(on) => {
                                             v.settings.close_on_blur = on;
                                         }
+                                        handover::Pushed::FolderGrid(on) => {
+                                            v.settings.folder_grid = on;
+                                            if v.shown.set_folder_grid(on) {
+                                                repaint = true;
+                                                update_title = true;
+                                            }
+                                        }
                                     }
                                 }
                             });
                             if let Some(on) = set_top {
                                 apply_topmost(hwnd, on || hosted(), false);
+                            }
+                            if update_title {
+                                set_title(hwnd);
                             }
                             if repaint {
                                 let _ = InvalidateRect(hwnd, None, false);

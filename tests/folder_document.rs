@@ -157,3 +157,176 @@ fn symlink_subfolders_are_skipped_without_looping() {
     // (not a directory) while `inner_loop` is skipped entirely by walk_dir; neither recurses.
     assert!(t.iter().any(|s| s == "2 files in 1 folder, 512 bytes"), "symlink loops skipped: {t:?}");
 }
+
+/// Minimal valid 40x20 WebP image (decodable on every platform without WIC).
+fn tiny_webp() -> Vec<u8> {
+    let rgb: Vec<u8> = (0..40 * 20).flat_map(|_| [0u8, 128, 255]).collect();
+    let mut out = Vec::new();
+    image_webp::WebPEncoder::new(&mut out).encode(&rgb, 40, 20, image_webp::ColorType::Rgb8).unwrap();
+    out
+}
+
+fn spot(doc: &mut Box<dyn Document>, vp: Viewport, label: &str) -> (i32, i32) {
+    let f = doc.view(&vp, &FixedMeasure);
+    f.items
+        .iter()
+        .find_map(|i| match i {
+            qlite::documents::Item::Text { rect, text, .. } if text == label => Some((rect.x + 2, rect.y + rect.h / 2)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{label:?} not found in {:?}", f.texts()))
+}
+
+#[test]
+fn folders_and_zips_sort_naturally() {
+    use std::io::Write;
+    let dir = TempDir::new("folder-natural");
+    for n in [0, 1, 2, 10, 11, 20] {
+        std::fs::write(dir.join(&format!("{n}.txt")), format!("file {n}")).unwrap();
+    }
+    let mut doc = open(dir.path());
+    let t = texts(&mut doc, Viewport::new(600, 600));
+    let names: Vec<&str> = t.iter().map(String::as_str).filter(|s| s.ends_with(".txt")).collect();
+    assert_eq!(names, vec!["0.txt", "1.txt", "2.txt", "10.txt", "11.txt", "20.txt"]);
+
+    // Archives use the same natural sort order.
+    let zip_path = dir.join("pages.zip");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for n in [10, 2, 0, 1, 20, 11] {
+        z.start_file(format!("{n}.txt"), opts).unwrap();
+        z.write_all(b"hi").unwrap();
+    }
+    z.finish().unwrap();
+    let mut zdoc = open(&zip_path);
+    let zt = texts(&mut zdoc, Viewport::new(600, 600));
+    let znames: Vec<&str> = zt.iter().map(String::as_str).filter(|s| s.ends_with(".txt")).collect();
+    assert_eq!(znames, vec!["0.txt", "1.txt", "2.txt", "10.txt", "11.txt", "20.txt"]);
+}
+
+#[test]
+fn clicking_folder_files_previews_in_place_steps_siblings_and_never_deletes_originals() {
+    let dir = TempDir::new("folder-click-preview");
+    let f0 = dir.join("0.txt");
+    let f2 = dir.join("2.webp");
+    let f10 = dir.join("10.txt");
+    std::fs::write(&f0, "first note content").unwrap();
+    std::fs::write(&f2, tiny_webp()).unwrap();
+    std::fs::write(&f10, "tenth note content").unwrap();
+
+    let mut doc = open(dir.path());
+    let vp = Viewport::new(700, 500);
+    assert!(!doc.is_inside());
+    assert_eq!(doc.active_path(), None);
+
+    // Click 0.txt to preview directly from disk.
+    let (x, y) = spot(&mut doc, vp, "0.txt");
+    assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+    assert!(doc.is_inside());
+    assert_eq!(doc.kind(), "text");
+    assert!(doc.edit_offered(), "disk text file offers Edit");
+    assert_eq!(doc.active_path().as_deref(), Some(f0.as_path()));
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("0.txt"));
+    let t = texts(&mut doc, vp);
+    assert!(t.iter().any(|s| s.contains("first note content")), "{t:?}");
+    assert!(t.iter().any(|s| s.contains("Back to the folder") && s.contains("(1 / 3)")), "{t:?}");
+
+    // Step forward -> 2.webp (natural sort order!).
+    assert!(doc.step_inside(1, &vp).is_some());
+    assert_eq!(doc.kind(), "image");
+    assert!(!doc.edit_offered(), "image file does not offer text Edit");
+    assert_eq!(doc.active_path().as_deref(), Some(f2.as_path()));
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("2.webp"));
+
+    // Step forward -> 10.txt, then past end returns None.
+    assert!(doc.step_inside(1, &vp).is_some());
+    assert_eq!(doc.active_path().as_deref(), Some(f10.as_path()));
+    assert!(doc.step_inside(1, &vp).is_none());
+
+    // Step back -> 2.webp, then Esc/go_back returns to folder listing.
+    assert!(doc.step_inside(-1, &vp).is_some());
+    assert_eq!(doc.active_path().as_deref(), Some(f2.as_path()));
+    assert!(doc.go_back().is_some());
+    assert!(!doc.is_inside());
+    assert_eq!(doc.kind(), "folder");
+    assert_eq!(doc.active_path(), None);
+    assert!(doc.go_back().is_none(), "at root folder, go_back returns None");
+
+    // Re-open 0.txt and drop the document while still inside: real files MUST remain untouched.
+    let (x, y) = spot(&mut doc, vp, "0.txt");
+    assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+    drop(doc);
+    assert!(f0.exists(), "original disk file 0.txt must never be deleted");
+    assert!(f2.exists(), "original disk file 2.webp must never be deleted");
+    assert!(f10.exists(), "original disk file 10.txt must never be deleted");
+}
+
+#[cfg(unix)]
+#[test]
+fn clicking_a_symlink_file_in_a_folder_is_refused() {
+    let dir = TempDir::new("folder-symlink-file");
+    let outside = TempDir::new("folder-symlink-outside");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "top secret").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join("escape.txt")).unwrap();
+
+    let mut doc = open(dir.path());
+    let vp = Viewport::new(700, 400);
+    let (x, y) = spot(&mut doc, vp, "escape.txt");
+    assert!(doc.click(&vp, &FixedMeasure, x, y).is_some());
+    let t = texts(&mut doc, vp);
+    assert!(!t.iter().any(|s| s.contains("top secret")), "must not read symlink target: {t:?}");
+    assert!(t.iter().any(|s| s.contains("Symbolic links")), "should explain refusal: {t:?}");
+    assert_eq!(doc.active_path(), None);
+    assert!(!doc.edit_offered());
+}
+
+#[test]
+fn folder_grid_mode_renders_thumbnails_drills_into_subfolders_and_pops_back() {
+    let dir = TempDir::new("folder-grid");
+    std::fs::create_dir(dir.join("Chap 1")).unwrap();
+    std::fs::write(dir.join("cover.webp"), tiny_webp()).unwrap();
+    std::fs::write(dir.join("Chap 1").join("page.txt"), "chapter one page").unwrap();
+
+    let ctx = OpenContext { host: documents::Host::INLINE, folder_grid: false, ..OpenContext::default() };
+    let mut doc = documents::open(dir.path(), &ctx);
+    let vp = Viewport::new(760, 500);
+
+    // Click the "Grid" header pill to switch to grid mode and emit a persistence change.
+    let (gx, gy) = spot(&mut doc, vp, "Grid");
+    assert!(doc.click(&vp, &FixedMeasure, gx, gy).is_some());
+    assert_eq!(doc.take_grid_change(), Some(true));
+
+    // First grid paint triggers the inline thumbnail worker; second paint renders the cached bitmap.
+    let _ = doc.view(&vp, &FixedMeasure);
+    let frame = doc.view(&vp, &FixedMeasure);
+    let has_bitmap = frame.items.iter().any(|it| matches!(it, qlite::documents::Item::Bitmap { .. }));
+    assert!(has_bitmap, "WebP thumbnail should render as Item::Bitmap in Grid mode");
+
+    // Click subfolder "Chap 1" to drill down.
+    let (cx, cy) = spot(&mut doc, vp, "Chap 1");
+    assert!(doc.click(&vp, &FixedMeasure, cx, cy).is_some());
+    assert!(doc.is_inside());
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("Chap 1"));
+    assert_eq!(doc.active_path().as_deref(), Some(dir.join("Chap 1").as_path()));
+
+    // Click "page.txt" inside drilled-down subfolder.
+    let (px, py) = spot(&mut doc, vp, "page.txt");
+    assert!(doc.click(&vp, &FixedMeasure, px, py).is_some());
+    assert_eq!(doc.kind(), "text");
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("Chap 1 \u{203A} page.txt"));
+    assert_eq!(doc.active_path().as_deref(), Some(dir.join("Chap 1").join("page.txt").as_path()));
+
+    // Esc #1 -> back to Chap 1 grid; Esc #2 -> back to root grid; Esc #3 -> None (close preview).
+    assert!(doc.go_back().is_some());
+    assert_eq!(doc.kind(), "folder");
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("Chap 1"));
+    assert!(doc.go_back().is_some());
+    assert_eq!(doc.active_breadcrumb(), None);
+    assert!(!doc.is_inside());
+    assert!(doc.go_back().is_none());
+
+    // Toggle back to List via hotkey method.
+    assert_eq!(doc.toggle_grid(), Some(false));
+    assert_eq!(doc.toggle_grid(), Some(true));
+}

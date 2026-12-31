@@ -327,6 +327,62 @@ impl Preview {
         Some(self.thumbnails)
     }
 
+    /// True while viewing an inner file or drilled-down subfolder inside a listing.
+    pub fn is_inside(&self) -> bool {
+        self.doc.is_inside()
+    }
+
+    /// Steps back one level inside a listing (inner file -> listing, or grid subfolder -> parent).
+    /// Returns true if the document stepped back (the window repaints and updates its title).
+    pub fn go_back(&mut self) -> bool {
+        let Some(vp) = self.doc.go_back() else { return false };
+        self.vp = vp;
+        self.strip.clear();
+        self.selection.clear();
+        self.pan = None;
+        self.text_lines = None;
+        true
+    }
+
+    /// Steps to the previous (`delta < 0`) or next (`delta > 0`) sibling file inside a listing.
+    /// Returns true when a sibling file was opened.
+    pub fn step_inside(&mut self, delta: isize) -> bool {
+        let Some(vp) = self.doc.step_inside(delta, &self.vp) else { return false };
+        self.vp = vp;
+        self.strip.clear();
+        self.selection.clear();
+        self.pan = None;
+        self.text_lines = None;
+        true
+    }
+
+    /// Sets folder thumbnail grid mode on a folder listing. Returns true if it changed.
+    pub fn set_grid(&mut self, on: bool) -> bool {
+        if !self.doc.set_grid(on) {
+            return false;
+        }
+        self.vp = self.vp.scrolled(0, 0);
+        self.selection.clear();
+        self.pan = None;
+        self.text_lines = None;
+        true
+    }
+
+    /// G: switches folder listing between list and thumbnail grid. Returns the new setting.
+    pub fn toggle_grid(&mut self) -> Option<bool> {
+        let on = self.doc.toggle_grid()?;
+        self.vp = self.vp.scrolled(0, 0);
+        self.selection.clear();
+        self.pan = None;
+        self.text_lines = None;
+        Some(on)
+    }
+
+    /// A List/Grid toggle clicked inside a folder listing since the last call, to persist.
+    pub fn take_grid_change(&mut self) -> Option<bool> {
+        self.doc.take_grid_change()
+    }
+
     /// The thumbnail strip's width, 0 when there is none: client x less this (and y less
     /// [`caption_height`](Self::caption_height)) is the content's point.
     pub fn strip_width(&self) -> i32 {
@@ -543,6 +599,8 @@ impl Preview {
             None => match self.doc.click_with(&self.vp, measure, x, y, ctrl, shift) {
                 Some(vp) => {
                     self.vp = vp;
+                    self.pan = None;
+                    self.text_lines = None;
                     true
                 }
                 None => false,

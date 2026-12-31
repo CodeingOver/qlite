@@ -50,13 +50,13 @@ pub fn edit_offered(path: &Path) -> bool {
 /// The Viewer: asks the Helper to open `path`, which this window shows. True if it was taken
 /// (or, with no Helper and no sandbox, opened here).
 pub fn ask(hwnd: HWND, path: &Path) -> bool {
-    ask_tag(hwnd, path, OPEN_FILE, offered, spawn_open)
+    ask_tag(hwnd, path, OPEN_FILE, offered, |p| spawn_open(p, None))
 }
 
 /// The Viewer: asks the Helper to open text file `path` in the configured text editor, or
 /// folder `path` in the configured folder editor.
 pub fn ask_edit(hwnd: HWND, path: &Path) -> bool {
-    ask_tag(hwnd, path, EDIT_IN_NOTEPAD, edit_offered, spawn_edit)
+    ask_tag(hwnd, path, EDIT_IN_NOTEPAD, edit_offered, |p| spawn_edit(p, None))
 }
 
 fn ask_tag(hwnd: HWND, path: &Path, tag: usize, allow: fn(&Path) -> bool, direct: fn(std::path::PathBuf) -> bool) -> bool {
@@ -83,31 +83,27 @@ fn ask_tag(hwnd: HWND, path: &Path, tag: usize, allow: fn(&Path) -> bool, direct
 }
 
 /// The Helper got [`OPEN_FILE`] (spelling checked): opens the file if `req.hwnd` is a Preview
-/// of ours that it handed `req.path`. On the keyboard hook's thread: quick checks only; the
-/// opening runs on a thread of its own.
+/// of ours that it handed `req.path` (or a verified descendant inside a shown folder). On the
+/// keyboard hook's thread: quick checks only; verification and opening run on a thread of its own.
 pub fn requested(req: OpenRequest) -> bool {
     let Some(pid) = super::copy_out::our_preview(HWND(req.hwnd as *mut _)) else { return false };
-    if !super::copy_out::shows(pid, &req.path) {
-        return false;
-    }
-    spawn_open(req.path)
+    let Some(root) = super::copy_out::authorized_root(pid, &req.path) else { return false };
+    spawn_open(req.path, root)
 }
 
 /// The Helper got [`EDIT_IN_NOTEPAD`] (spelling checked): opens `req.path` in the configured
 /// text editor (or Notepad by default), or configured folder editor for directories, if
-/// `req.hwnd` is a Preview of ours that it handed `req.path`.
+/// `req.hwnd` is a Preview of ours that it handed `req.path` (or a verified descendant).
 pub fn requested_edit(req: OpenRequest) -> bool {
     let Some(pid) = super::copy_out::our_preview(HWND(req.hwnd as *mut _)) else { return false };
-    if !super::copy_out::shows(pid, &req.path) {
-        return false;
-    }
-    spawn_edit(req.path)
+    let Some(root) = super::copy_out::authorized_root(pid, &req.path) else { return false };
+    spawn_edit(req.path, root)
 }
 
 /// Opens `path` in the configured editor on a background thread: for directories, uses only
 /// `[view] folder_editor` (never Notepad); for files, passes `path` as data to the editor
 /// executable (never `ShellExecuteW`), falling back to `System32\notepad.exe`.
-fn spawn_edit(path: std::path::PathBuf) -> bool {
+fn spawn_edit(path: std::path::PathBuf, root: Option<std::path::PathBuf>) -> bool {
     if !open_file::edit_offered(&path) {
         return false;
     }
@@ -117,6 +113,13 @@ fn spawn_edit(path: std::path::PathBuf) -> bool {
         .name("edit-text".into())
         .stack_size(256 << 10)
         .spawn(move || unsafe {
+            let path = match root {
+                Some(ref r) => match super::container::verify_descendant(r, &path) {
+                    Some(real) if open_file::edit_offered(&real) => real,
+                    _ => return,
+                },
+                None => path,
+            };
             let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
             let attrs = GetFileAttributesW(PCWSTR(file.as_ptr()));
             if attrs == INVALID_FILE_ATTRIBUTES {
@@ -135,7 +138,7 @@ fn spawn_edit(path: std::path::PathBuf) -> bool {
 
 /// Opens `path` with its type's default app, on a thread of its own (starting an app can be
 /// slow), unless Windows counts the type as dangerous.
-fn spawn_open(path: std::path::PathBuf) -> bool {
+fn spawn_open(path: std::path::PathBuf, root: Option<std::path::PathBuf>) -> bool {
     if !open_file::offered(&path) {
         return false;
     }
@@ -144,6 +147,13 @@ fn spawn_open(path: std::path::PathBuf) -> bool {
         .name("open-file".into())
         .stack_size(256 << 10)
         .spawn(move || unsafe {
+            let path = match root {
+                Some(ref r) => match super::container::verify_descendant(r, &path) {
+                    Some(real) if open_file::offered(&real) => real,
+                    _ => return,
+                },
+                None => path,
+            };
             let file: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
             let attrs = GetFileAttributesW(PCWSTR(file.as_ptr()));
             if attrs == INVALID_FILE_ATTRIBUTES {

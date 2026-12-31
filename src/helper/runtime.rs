@@ -114,6 +114,7 @@ pub trait Tray {
     fn push_always_on_top(&mut self, _on: bool) {}
     /// Tells every open Preview whether clicking outside closes it.
     fn push_close_on_blur(&mut self, _on: bool) {}
+    fn push_folder_grid(&mut self, _on: bool) {}
     /// Removes the icon and stops the Helper.
     fn exit(&mut self);
 }
@@ -275,6 +276,7 @@ impl<P: Ports> Runtime<P> {
             Action::SetTrayIcon(on) => self.ports.set_tray_icon(on),
             Action::PushAlwaysOnTop(on) => self.ports.push_always_on_top(on),
             Action::PushCloseOnBlur(on) => self.ports.push_close_on_blur(on),
+            Action::PushFolderGrid(on) => self.ports.push_folder_grid(on),
             Action::StepSelection(dir) => {
                 if let Some(sel) = self.ports.step_selection(dir) {
                     return Some(Event::Selected(sel));

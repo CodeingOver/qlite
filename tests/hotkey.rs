@@ -149,6 +149,8 @@ fn the_preview_keys_do_what_they_did() {
     assert_eq!(press(vk::Q, NONE), Some(Action::OpenInApp));
     assert_eq!(press(vk::E, NONE), Some(Action::EditInNotepad));
     assert_eq!(press(vk::F, NONE), Some(Action::ToggleView));
+    assert_eq!(press(vk::G, NONE), Some(Action::ToggleGrid));
+    assert_eq!(press(vk::BACK, NONE), Some(Action::Back));
     assert_eq!(press(vk::F5, NONE), Some(Action::Reload));
     assert_eq!(press(vk::A, ctrl), Some(Action::SelectAll));
     assert_eq!(press(vk::C, ctrl), Some(Action::Copy));
@@ -172,6 +174,9 @@ fn letter_keys_fire_only_with_their_own_modifiers() {
     assert_eq!(press(vk::E, shift), None);
     assert_eq!(press(vk::E, Modifiers { ctrl: true, ..NONE }), None);
     assert_eq!(press(vk::F, Modifiers { ctrl: true, ..NONE }), None);
+    assert_eq!(press(vk::G, shift), None);
+    assert_eq!(press(vk::G, Modifiers { ctrl: true, ..NONE }), None);
+    assert_eq!(press(vk::BACK, shift), None);
     assert_eq!(press(vk::F5, shift), None);
     assert_eq!(press(vk::C, ctrl_shift), None);
     assert_eq!(press(vk::A, NONE), None);
@@ -181,7 +186,7 @@ fn letter_keys_fire_only_with_their_own_modifiers() {
 fn alt_presses_do_nothing_but_the_preview_key() {
     // Windows sends them as system keys (Alt+Space opens the window menu).
     let alt = Modifiers { alt: true, ..NONE };
-    for code in [vk::SPACE, vk::ENTER, vk::P, vk::Q, vk::ESCAPE, vk::LEFT] {
+    for code in [vk::SPACE, vk::ENTER, vk::P, vk::Q, vk::G, vk::BACK, vk::ESCAPE, vk::LEFT] {
         assert_eq!(press(code, alt), None, "{code:#x}");
     }
     let alt_q = Hotkey::parse("alt+q").unwrap();
@@ -225,4 +230,7 @@ fn a_refused_key_says_what_it_does() {
     assert!(why.contains("reloads"), "{why}");
     let why = Hotkey::parse("q").unwrap_err();
     assert!(why.contains("opens it in its default app"), "{why}");
+    let why = Hotkey::parse("g").unwrap_err();
+    assert!(why.contains("grid"), "{why}");
+    assert!(Hotkey::parse("ctrl+g").is_ok());
 }

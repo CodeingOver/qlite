@@ -561,13 +561,14 @@ pub fn save_message(change: &Change) -> Option<String> {
         Change::View(key, mode) => Some(format!("view:{key}={}", mode.name())),
         Change::Volume(v) => Some(format!("volume:{v}")),
         Change::Thumbnails(on) => Some(format!("thumbnails:{on}")),
+        Change::FolderGrid(on) => Some(format!("folder_grid:{on}")),
         Change::Theme(_) => None,
     }
 }
 
 /// The change a [`SAVE_SETTING`] message asks for. The sender is a process that reads files
 /// nobody vouches for, so anything but a sensible placement, a known Fill/Fit choice, a
-/// volume from 0 to 100 or thumbnails on or off is refused.
+/// volume from 0 to 100, thumbnails, or folder grid on or off is refused.
 pub fn parse_save(data: &str) -> Option<Change> {
     match data.split_once(':')? {
         ("window", rect) => parse_window(rect).map(Change::Window),
@@ -575,6 +576,8 @@ pub fn parse_save(data: &str) -> Option<Change> {
         ("volume", v) => crate::settings::parse_volume(v).map(Change::Volume),
         ("thumbnails", "true") => Some(Change::Thumbnails(true)),
         ("thumbnails", "false") => Some(Change::Thumbnails(false)),
+        ("folder_grid", "true") => Some(Change::FolderGrid(true)),
+        ("folder_grid", "false") => Some(Change::FolderGrid(false)),
         _ => None,
     }
 }
@@ -590,6 +593,8 @@ pub enum Pushed {
     AlwaysOnTop(bool),
     /// Whether the live Preview closes when clicking outside it.
     CloseOnBlur(bool),
+    /// Whether folder previews open in thumbnail grid mode.
+    FolderGrid(bool),
 }
 
 /// The data of a [`VIEW`] message.
@@ -599,12 +604,12 @@ pub fn push_message(pushed: Pushed) -> String {
         Pushed::PageWheel(key, on) => format!("wheel:{key}={on}"),
         Pushed::AlwaysOnTop(on) => format!("ontop:{on}"),
         Pushed::CloseOnBlur(on) => format!("blur:{on}"),
+        Pushed::FolderGrid(on) => format!("grid:{on}"),
     }
 }
 
-/// What a [`VIEW`] message says: a known Fill/Fit choice, page-wheel switch, always-on-top, or
-/// close-on-blur flag, else `None`. Only a Preview takes these: none of these except `view` is
-/// ever a [`SAVE_SETTING`] a Viewer may ask for (see [`parse_save`]).
+/// What a [`VIEW`] message says: a known Fill/Fit choice, page-wheel switch, always-on-top,
+/// close-on-blur, or folder-grid flag, else `None`.
 pub fn parse_push(data: &str) -> Option<Pushed> {
     match data.split_once(':')? {
         ("view", view) => parse_view(view).map(|(key, mode)| Pushed::View(key, mode)),
@@ -615,6 +620,7 @@ pub fn parse_push(data: &str) -> Option<Pushed> {
         }
         ("ontop", on) => Some(Pushed::AlwaysOnTop(crate::settings::parse_bool(on)?)),
         ("blur", on) => Some(Pushed::CloseOnBlur(crate::settings::parse_bool(on)?)),
+        ("grid", on) => Some(Pushed::FolderGrid(crate::settings::parse_bool(on)?)),
         _ => None,
     }
 }

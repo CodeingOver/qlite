@@ -12,6 +12,7 @@ use crate::helper::Modifiers;
 
 /// Virtual-key codes (the Win32 `VK_*` values), kept here so this module needs no Windows API.
 pub mod vk {
+    pub const BACK: u16 = 0x08;
     pub const SPACE: u16 = 0x20;
     pub const ENTER: u16 = 0x0D;
     pub const TAB: u16 = 0x09;
@@ -30,6 +31,7 @@ pub mod vk {
     pub const C: u16 = 0x43;
     pub const E: u16 = 0x45;
     pub const F: u16 = 0x46;
+    pub const G: u16 = 0x47;
     pub const P: u16 = 0x50;
     pub const Q: u16 = 0x51;
     pub const T: u16 = 0x54;
@@ -170,8 +172,10 @@ impl Hotkey {
 pub enum Action {
     /// Close, as the preview key does (a pinned Preview stays open).
     PreviewKey,
-    /// Esc: close the Preview, pinned or not.
+    /// Esc: step back inside a listing, or close the Preview when at the root.
     Close,
+    /// Backspace: step back inside a listing (folder/archive).
+    Back,
     SelectAll,
     Copy,
     Pin,
@@ -181,6 +185,8 @@ pub enum Action {
     EditInNotepad,
     /// Fill or fit.
     ToggleView,
+    /// Folder list or thumbnail grid.
+    ToggleGrid,
     /// Page thumbnails shown or hidden.
     ToggleThumbnails,
     Reload,
@@ -218,6 +224,7 @@ struct Entry {
 const KEYS: &[Entry] = &[
     Entry { vk: vk::SPACE, held: Held::AnyButAlt, action: Action::PreviewKey, does: "closes it" },
     Entry { vk: vk::ESCAPE, held: Held::AnyButAlt, action: Action::Close, does: "closes it" },
+    Entry { vk: vk::BACK, held: Held::None, action: Action::Back, does: "goes back" },
     Entry { vk: vk::A, held: Held::Ctrl, action: Action::SelectAll, does: "selects everything" },
     Entry { vk: vk::C, held: Held::Ctrl, action: Action::Copy, does: "copies" },
     Entry { vk: vk::INSERT, held: Held::Ctrl, action: Action::Copy, does: "copies" },
@@ -225,6 +232,7 @@ const KEYS: &[Entry] = &[
     Entry { vk: vk::Q, held: Held::None, action: Action::OpenInApp, does: "opens it in its default app" },
     Entry { vk: vk::E, held: Held::None, action: Action::EditInNotepad, does: "opens it in Notepad" },
     Entry { vk: vk::F, held: Held::None, action: Action::ToggleView, does: "switches between fill and fit" },
+    Entry { vk: vk::G, held: Held::None, action: Action::ToggleGrid, does: "switches folder view between list and grid" },
     Entry { vk: vk::T, held: Held::None, action: Action::ToggleThumbnails, does: "shows or hides page thumbnails" },
     Entry { vk: vk::F5, held: Held::None, action: Action::Reload, does: "reloads the file" },
     Entry { vk: vk::ENTER, held: Held::AnyButAlt, action: Action::Play(PlayKey::Toggle), does: "plays and pauses audio and video" },

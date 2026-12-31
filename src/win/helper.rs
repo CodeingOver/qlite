@@ -1179,6 +1179,9 @@ impl Tray for Win32 {
         CLOSE_ON_BLUR.store(on, Ordering::Relaxed);
         push(qlite::handover::Pushed::CloseOnBlur(on));
     }
+    fn push_folder_grid(&mut self, on: bool) {
+        push(qlite::handover::Pushed::FolderGrid(on));
+    }
     fn set_theme(&mut self, choice: Choice) {
         // The administrator's theme stays.
         if super::locked_keys().contains(&("view", "theme")) {

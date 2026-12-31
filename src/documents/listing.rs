@@ -44,9 +44,10 @@ use std::{
 
 use super::{
     file_card::{self, date_text, size_text},
-    platform::Host,
     locale::CivilTime,
-    theme, Align, Color, Document, Frame, Measure, OpenContext, Rect, Selectable, Size, Steps, TextStyle, Viewport,
+    picture_decoding::{PictureFile, Reader},
+    platform::Host,
+    theme, Align, Bitmap, Color, Document, Frame, Item, Measure, OpenContext, Rect, Selectable, Size, Steps, TextStyle, Viewport,
 };
 use crate::handover::CopyOutcome;
 use crate::host_frame::mix;
@@ -180,10 +181,16 @@ const MAX_SCAN_DEPTH: usize = 64;
 const MAX_SCAN_MS: u64 = 60_000;
 const MAX_STAT_DIRS: usize = 32_768;
 
+/// Maximum RAM held by decoded folder grid thumbnails (4 MB).
+const MAX_THUMB_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest image file decoded for a folder grid thumbnail.
+const MAX_THUMB_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// A real filesystem folder listing: lists direct children immediately, computes recursive
-/// subfolder sizes on a background thread (skipping symlinks/junctions), and loads a
-/// subfolder's contents on click.
+/// subfolder sizes on a background thread (skipping symlinks/junctions), loads subfolder
+/// contents on click, opens child files inline, and optionally displays lazy image thumbnails.
 pub fn new_folder(
+    root: PathBuf,
     entries: impl Entries + 'static,
     list_sub: ListSub,
     root_links: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -192,10 +199,13 @@ pub fn new_folder(
 ) -> Box<dyn Document> {
     let bg = host(ctx);
     let mut doc = Listing::blank("folder", "This folder is empty", bg, ctx, None);
-    doc.again = (ctx.embedded_rows.is_none()).then_some(again);
+    let interactive = ctx.embedded_rows.is_none();
+    doc.again = interactive.then_some(again);
+    doc.ctx = interactive.then(|| ctx.clone());
     doc.counts_rest = true;
     doc.source = Some(Box::new(entries));
     doc.folder = Some(FolderTree {
+        root,
         list_sub,
         scan: Arc::new(FolderScan {
             links: root_links,
@@ -203,6 +213,14 @@ pub fn new_folder(
         }),
         applied_version: 0,
         started: false,
+        grid: interactive && ctx.folder_grid,
+        grid_changed: None,
+        grid_dir: String::new(),
+        grid_stack: Vec::new(),
+        grid_items: Vec::new(),
+        grid_toggle: None,
+        grid_back: None,
+        thumbs: Arc::new(ThumbPool::default()),
     });
     Box::new(doc)
 }
@@ -487,11 +505,98 @@ struct FolderScan {
     version: AtomicU64,
 }
 
+/// One tile shown in folder thumbnail grid mode.
+#[derive(Clone)]
+struct GridItem {
+    name: String,
+    /// Slash-separated path relative to the folder root.
+    rel: String,
+    is_dir: bool,
+    is_link: bool,
+    size: String,
+}
+
+enum ThumbEntry {
+    Ready(Arc<Bitmap>),
+    Failed,
+}
+
+struct CachedThumb {
+    entry: ThumbEntry,
+    bytes: usize,
+    used: u64,
+}
+
+struct ThumbRequest {
+    rel: String,
+    path: PathBuf,
+    max: Size,
+    bg: Color,
+    dark: bool,
+}
+
+#[derive(Default)]
+struct ThumbState {
+    /// Keyed by `(rel, max_w, max_h, dark)`.
+    cache: HashMap<(String, i32, i32, bool), CachedThumb>,
+    bytes: usize,
+    tick: u64,
+    /// Viewport-ordered decode queue (replaced on each grid paint).
+    wanted: Vec<ThumbRequest>,
+    worker_running: bool,
+}
+
+impl ThumbState {
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.bytes = 0;
+        self.wanted.clear();
+    }
+
+    fn insert(&mut self, key: (String, i32, i32, bool), entry: ThumbEntry, bytes: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        let used = self.tick;
+        if let Some(old) = self.cache.insert(key, CachedThumb { entry, bytes, used }) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        while self.bytes > MAX_THUMB_CACHE_BYTES && self.cache.len() > 1 {
+            let Some(oldest) = self.cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else { break };
+            if let Some(removed) = self.cache.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThumbPool {
+    state: Mutex<ThumbState>,
+    stop: AtomicBool,
+}
+
 struct FolderTree {
+    root: PathBuf,
     list_sub: ListSub,
     scan: Arc<FolderScan>,
     applied_version: u64,
     started: bool,
+    /// Thumbnail grid mode (persisted in `[view] folder_grid`).
+    grid: bool,
+    /// Pending grid toggle from clicking the header button, for Viewer to save.
+    grid_changed: Option<bool>,
+    /// Current slash-separated subfolder shown in grid mode (`""` = root).
+    grid_dir: String,
+    /// Saved `(parent_dir, viewport)` stack for Back/Esc out of drilled-down grid subfolders.
+    grid_stack: Vec<(String, Viewport)>,
+    /// Direct children of `grid_dir`, naturally sorted with folders first.
+    grid_items: Vec<GridItem>,
+    /// Header List/Grid toggle hit rect, as last drawn.
+    grid_toggle: Option<Rect>,
+    /// Grid subfolder Back button hit rect, as last drawn.
+    grid_back: Option<Rect>,
+    /// Lazy background thumbnail decoder + 4 MB LRU cache.
+    thumbs: Arc<ThumbPool>,
 }
 
 /// One line of the listing: a folder or a file, indented under the folders that hold it.
@@ -660,6 +765,7 @@ impl Drop for Listing {
         self.shared.stop.store(true, Relaxed);
         if let Some(f) = &self.folder {
             f.scan.stop.store(true, Relaxed);
+            f.thumbs.stop.store(true, Relaxed);
         }
         self.close_inside();
         // A copy still under way removes its staging folder (and then this one) when done.
@@ -673,11 +779,27 @@ impl Drop for Listing {
     }
 }
 
-/// A file from the archive, previewed in the listing's place.
+/// Backing file of an [`Inside`] preview: distinguishes disposable archive extracts from real
+/// user files on disk so [`Listing::close_inside`] can never delete a user file.
+enum InsideFile {
+    /// Copied out of an archive into `AC\Temp\qlite-archive-...`: deleted when closed.
+    Temp(PathBuf),
+    /// Real file on disk inside a previewed folder: NEVER deleted.
+    Disk(PathBuf),
+    /// Error card with no backing file.
+    None,
+}
+
+/// A file from a folder or archive, previewed in the listing's place.
 struct Inside {
     doc: Box<dyn Document>,
-    /// The copy it was opened from, deleted when it closes.
-    file: PathBuf,
+    file: InsideFile,
+    /// Relative slash-separated path inside the listing, used for sibling stepping and title.
+    rel_path: String,
+    /// Leaf display name.
+    name: String,
+    /// 1-based `(index, total)` among sibling files for the Back pill label.
+    pos: Option<(usize, usize)>,
     /// Where the listing was scrolled, to go back to.
     back: Viewport,
     /// The Back button, as last drawn.
@@ -722,14 +844,16 @@ impl Listing {
         }
     }
 
-    /// Closes the file being previewed, if any, and deletes its copy.
+    /// Closes the file being previewed, if any; deletes ONLY temporary archive copies.
     fn close_inside(&mut self) {
         if let Some(inside) = self.inside.take() {
-            // The document (and any map of the file) goes first, then the file it was opened from.
+            // The document (and any map of the file) goes first, then any temporary copy.
             drop(inside.doc);
-            if std::fs::remove_file(&inside.file).is_ok() {
-                if let Some(folder) = inside.file.parent() {
-                    let _ = std::fs::remove_dir(folder);
+            if let InsideFile::Temp(path) = inside.file {
+                if std::fs::remove_file(&path).is_ok() {
+                    if let Some(folder) = path.parent() {
+                        let _ = std::fs::remove_dir(folder);
+                    }
                 }
             }
         }
@@ -745,9 +869,14 @@ impl Listing {
         self.shown.get((y / row_h) as usize).copied()
     }
 
-    /// True if a click on a file row opens it.
+    /// True if a click on a file row opens it inline.
     fn opens_files(&self) -> bool {
-        self.extract.is_some() && !self.late_size
+        (self.extract.is_some() || (self.folder.is_some() && self.ctx.is_some())) && !self.late_size
+    }
+
+    /// True if this folder listing is currently showing thumbnail grid mode.
+    fn is_grid(&self) -> bool {
+        self.folder.as_ref().is_some_and(|f| f.grid)
     }
 
     /// A folder of this preview's own in the temporary folder, made on first use.
@@ -770,11 +899,56 @@ impl Listing {
         Err(format!("Couldn't copy the file out: {}", err.map(|e| e.to_string()).unwrap_or_default()))
     }
 
-    /// Copies file row `at` out and opens it in the listing's place. A file that can't be
-    /// copied opens as its File card, saying why.
+    /// Ordered `(rel_path, leaf_name)` list of sibling files in the current list/grid scope.
+    fn sibling_files(&self) -> Vec<(String, String)> {
+        if let Some(tree) = self.folder.as_ref().filter(|f| f.grid) {
+            return tree.grid_items.iter().filter(|i| !i.is_dir).map(|i| (i.rel.clone(), i.name.clone())).collect();
+        }
+        self.shown
+            .iter()
+            .filter_map(|&idx| {
+                let r = &self.rows[idx];
+                (!r.is_dir).then(|| (r.path.clone(), r.name.clone()))
+            })
+            .collect()
+    }
+
+    /// Opens file row `at` in the listing's place.
     fn open_inside(&mut self, at: usize, vp: &Viewport) {
-        let row = &self.rows[at];
-        let (name, path) = (row.name.clone(), row.path.clone());
+        let (name, rel) = (self.rows[at].name.clone(), self.rows[at].path.clone());
+        let siblings = self.sibling_files();
+        let pos = siblings.iter().position(|(p, _)| *p == rel).map(|i| (i + 1, siblings.len()));
+        self.open_inside_entry(rel, name, pos, *vp);
+    }
+
+    /// Opens `rel` (from a folder on disk or copied out of an archive) in the listing's place.
+    fn open_inside_entry(&mut self, rel: String, name: String, pos: Option<(usize, usize)>, back: Viewport) {
+        self.close_inside();
+        if self.folder.is_some() {
+            let result = {
+                let tree = self.folder.as_ref().unwrap();
+                let is_link = tree.scan.links.lock().unwrap_or_else(|p| p.into_inner()).contains(&rel);
+                if is_link {
+                    Err("Symbolic links aren't opened inside folder previews".to_string())
+                } else {
+                    join_rel(&tree.root, &rel).and_then(|disk_path| {
+                        if super::file_access::by_name()
+                            && std::fs::symlink_metadata(&disk_path).is_ok_and(|m| m.file_type().is_symlink())
+                        {
+                            return Err("Symbolic links aren't opened inside folder previews".to_string());
+                        }
+                        Ok(disk_path)
+                    })
+                }
+            };
+            let ctx = self.ctx.as_ref().expect("a context wherever folder files can be opened");
+            let (doc, file) = match result {
+                Ok(disk_path) => (super::open(&disk_path, ctx), InsideFile::Disk(disk_path)),
+                Err(reason) => (file_card::not_on_disk(Path::new(&name), &reason), InsideFile::None),
+            };
+            self.inside = Some(Inside { doc, file, rel_path: rel, name, pos, back, button: Rect::new(0, 0, 0, 0) });
+            return;
+        }
         self.copies += 1;
         let result = self.temp_dir().and_then(|dir| {
             // Each copy in a folder of its own, under (a safe form of) its own name, so a File
@@ -786,7 +960,7 @@ impl Listing {
             let f = File::options().write(true).create_new(true).open(&file).map_err(|e| format!("Couldn't copy the file out: {e}"))?;
             let mut w = BufWriter::new(f);
             let extract = self.extract.as_ref().ok_or("This archive's files can't be opened")?;
-            let copied = extract_one(extract, &path, &mut w).and_then(|()| w.flush().map_err(|e| format!("Couldn't copy the file out: {e}")));
+            let copied = extract_one(extract, &rel, &mut w).and_then(|()| w.flush().map_err(|e| format!("Couldn't copy the file out: {e}")));
             drop(w);
             match copied {
                 Ok(()) => Ok(file),
@@ -799,11 +973,237 @@ impl Listing {
         });
         let ctx = self.ctx.as_ref().expect("a context wherever files can be copied out");
         let (doc, file) = match result {
-            Ok(file) => (super::open(&file, ctx), file),
-            Err(reason) => (file_card::not_on_disk(Path::new(&name), &reason), PathBuf::new()),
+            Ok(file) => (super::open(&file, ctx), InsideFile::Temp(file)),
+            Err(reason) => (file_card::not_on_disk(Path::new(&name), &reason), InsideFile::None),
         };
-        self.inside = Some(Inside { doc, file, back: *vp, button: Rect::new(0, 0, 0, 0) });
+        self.inside = Some(Inside { doc, file, rel_path: rel, name, pos, back, button: Rect::new(0, 0, 0, 0) });
     }
+
+    /// Steps to the previous (`delta < 0`) or next (`delta > 0`) sibling file when viewing an
+    /// inner file. Preserves the original `back` scroll position for returning to the listing.
+    fn step_inside_file(&mut self, delta: isize, vp: &Viewport) -> Option<Viewport> {
+        if let Some(inside) = &mut self.inside {
+            if let Some(next_vp) = inside.doc.step_inside(delta, vp) {
+                return Some(next_vp);
+            }
+        }
+        let (cur_rel, back) = {
+            let inside = self.inside.as_ref()?;
+            (inside.rel_path.clone(), inside.back)
+        };
+        let siblings = self.sibling_files();
+        let cur = siblings.iter().position(|(p, _)| *p == cur_rel)?;
+        let next = cur.checked_add_signed(delta)?;
+        let (rel, name) = siblings.get(next)?.clone();
+        self.open_inside_entry(rel, name, Some((next + 1, siblings.len())), back);
+        Some(vp.scrolled(0, 0).zoomed(1.0))
+    }
+
+    /// Steps back one level: nested document -> inner file -> listing (or grid subfolder -> parent).
+    fn go_back_one(&mut self) -> Option<Viewport> {
+        if let Some(inside) = &mut self.inside {
+            if let Some(vp) = inside.doc.go_back() {
+                return Some(vp);
+            }
+            let back = inside.back;
+            self.close_inside();
+            return Some(back);
+        }
+        let (prev_dir, prev_vp) = {
+            let tree = self.folder.as_mut()?;
+            if !tree.grid {
+                return None;
+            }
+            tree.grid_stack.pop()?
+        };
+        self.load_grid_dir(&prev_dir);
+        Some(prev_vp)
+    }
+
+    /// Switches a real folder listing between List and Grid mode. Turning Grid off immediately
+    /// stops the thumbnail worker and frees cached bitmaps.
+    fn set_grid_mode(&mut self, on: bool, record_change: bool) -> bool {
+        let Some(tree) = &mut self.folder else { return false };
+        if self.ctx.is_none() || tree.grid == on {
+            return false;
+        }
+        tree.grid = on;
+        if record_change {
+            tree.grid_changed = Some(on);
+        }
+        if !on {
+            tree.thumbs.stop.store(true, Relaxed);
+            tree.thumbs.state.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            tree.grid_stack.clear();
+            tree.grid_dir.clear();
+            tree.grid_items.clear();
+            tree.grid_back = None;
+        } else {
+            tree.thumbs.stop.store(false, Relaxed);
+            self.sync_grid_root();
+        }
+        true
+    }
+
+    /// Rebuilds root-level `grid_items` from `self.rows` (depth 0) when `grid_dir` is empty.
+    fn sync_grid_root(&mut self) {
+        let Some(tree) = &mut self.folder else { return };
+        if !tree.grid || !tree.grid_dir.is_empty() {
+            return;
+        }
+        let links = tree.scan.links.lock().unwrap_or_else(|p| p.into_inner());
+        tree.grid_items = self
+            .rows
+            .iter()
+            .filter(|r| r.depth == 0)
+            .map(|r| GridItem {
+                name: r.name.clone(),
+                rel: r.path.clone(),
+                is_dir: r.is_dir,
+                is_link: links.contains(&r.path),
+                size: r.size.clone(),
+            })
+            .collect();
+    }
+
+    /// Loads direct children of `rel` (slash-separated; `""` for root) into `grid_items`.
+    fn load_grid_dir(&mut self, rel: &str) -> bool {
+        if rel.is_empty() {
+            if let Some(tree) = &mut self.folder {
+                tree.grid_dir.clear();
+            }
+            self.sync_grid_root();
+            return true;
+        }
+        let Some(tree) = &self.folder else { return false };
+        let depth = rel.split('/').count();
+        if depth > MAX_SCAN_DEPTH {
+            return false;
+        }
+        let list_sub = Arc::clone(&tree.list_sub);
+        let scan = Arc::clone(&tree.scan);
+        let Ok(mut children) = list_sub(rel, CAP) else { return false };
+        children.sort_by(|a, b| b.entry.is_dir.cmp(&a.entry.is_dir).then_with(|| natural_cmp(&a.entry.name, &b.entry.name)));
+        let state = scan.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut links = scan.links.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items = Vec::with_capacity(children.len());
+        for child in children {
+            let e = child.entry;
+            let child_rel = format!("{rel}/{}", e.name);
+            if child.is_link {
+                links.insert(child_rel.clone());
+            }
+            let size = if e.is_dir {
+                if child.is_link {
+                    String::new()
+                } else if let Some(st) = state.stats.get(&child_rel) {
+                    let plus = if st.truncated { "+" } else { "" };
+                    format!("{}{plus}", size_text(st.bytes))
+                } else {
+                    String::new()
+                }
+            } else {
+                e.size.map(size_text).unwrap_or_default()
+            };
+            items.push(GridItem { name: e.name, rel: child_rel, is_dir: e.is_dir, is_link: child.is_link, size });
+        }
+        drop(links);
+        drop(state);
+        if let Some(tree) = &mut self.folder {
+            tree.grid_dir = rel.to_string();
+            tree.grid_items = items;
+        }
+        true
+    }
+}
+
+/// Joins slash-separated relative path `rel` onto `root`, rejecting traversal or drive prefixes.
+fn join_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut p = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
+            return Err("Invalid file path".to_string());
+        }
+        p.push(part);
+    }
+    Ok(p)
+}
+
+/// Formats slash-separated relative path as breadcrumb (`"a/b.jpg"` -> `"a › b.jpg"`).
+fn fmt_rel(rel: &str) -> String {
+    rel.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{203A} ")
+}
+
+/// True for image extensions decoded lazily into folder Grid thumbnails (excludes heavy
+/// HEIC/HEIF/AVIF formats that spawn a child photo-decoder process).
+fn is_thumb_ext(name: &str) -> bool {
+    let ext = super::extension(Path::new(name));
+    let ext = ext.as_str();
+    if matches!(ext, "heic" | "heif" | "avif") {
+        return false;
+    }
+    super::image::EXTENSIONS.contains(&ext) || ext == "svg" || ext == "psd"
+}
+
+/// Background worker that decodes viewport-queued image thumbnails into the bounded 4 MB LRU cache.
+fn decode_thumbs(pool: &ThumbPool, ctx: &OpenContext, wake: fn()) {
+    let mut news = News::new(wake);
+    loop {
+        if pool.stop.load(Relaxed) {
+            pool.state.lock().unwrap_or_else(|p| p.into_inner()).worker_running = false;
+            return;
+        }
+        let next = {
+            let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.wanted.is_empty() {
+                st.worker_running = false;
+                None
+            } else {
+                Some(st.wanted.remove(0))
+            }
+        };
+        let Some(req) = next else {
+            news.now();
+            return;
+        };
+        let key = (req.rel, req.max.width, req.max.height, req.dark);
+        if pool.state.lock().unwrap_or_else(|p| p.into_inner()).cache.contains_key(&key) {
+            continue;
+        }
+        let decoded = decode_one_thumb(&req.path, req.max, req.bg, ctx);
+        if pool.stop.load(Relaxed) {
+            pool.state.lock().unwrap_or_else(|p| p.into_inner()).worker_running = false;
+            return;
+        }
+        let mut st = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        match decoded {
+            Some(bmp) => {
+                let bytes = bmp.bgrx.len();
+                st.insert(key, ThumbEntry::Ready(Arc::new(bmp)), bytes);
+            }
+            None => {
+                st.insert(key, ThumbEntry::Failed, 0);
+            }
+        }
+        drop(st);
+        news.tell();
+    }
+}
+
+fn decode_one_thumb(path: &Path, max: Size, bg: Color, ctx: &OpenContext) -> Option<Bitmap> {
+    let meta = super::file_access::metadata(path).ok()?;
+    if meta.is_dir() || meta.len() == 0 || meta.len() > MAX_THUMB_FILE_BYTES {
+        return None;
+    }
+    let pic = PictureFile::new(path, ctx.host.platform);
+    if pic.reader() == Reader::Photo {
+        return None;
+    }
+    if super::switched(pic.reader().type_name(), path, ctx).is_some() {
+        return None;
+    }
+    let mut src = pic.open(ctx).ok()?;
+    src.decode(max, bg).ok()
 }
 
 impl Listing {
@@ -1014,7 +1414,49 @@ fn parts(name: &str) -> Vec<&str> {
     name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect()
 }
 
-/// Tree order: at each level folders first, then by name ignoring case. A path that is a
+/// Case-insensitive natural comparison: runs of ASCII digits compare by numeric value
+/// (`0.jpg, 1.jpg, 2.jpg, ..., 10.jpg`) without overflowing on arbitrarily long digit runs.
+pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut zero_tie = Ordering::Equal;
+    while ia < ab.len() && ib < bb.len() {
+        if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+            let sa = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let na = &ab[sa..ia];
+            let nb = &bb[sb..ib];
+            let ta = &na[na.iter().position(|&c| c != b'0').unwrap_or(na.len())..];
+            let tb = &nb[nb.iter().position(|&c| c != b'0').unwrap_or(nb.len())..];
+            match ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)) {
+                Ordering::Equal => {
+                    if zero_tie == Ordering::Equal {
+                        zero_tie = na.len().cmp(&nb.len());
+                    }
+                }
+                ord => return ord,
+            }
+        } else {
+            let ca = a[ia..].chars().next().unwrap();
+            let cb = b[ib..].chars().next().unwrap();
+            ia += ca.len_utf8();
+            ib += cb.len_utf8();
+            let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+    ab.len().cmp(&bb.len()).then(zero_tie).then_with(|| a.cmp(b))
+}
+
+/// Tree order: at each level folders first, then natural order ignoring case. A path that is a
 /// folder of the other comes first.
 fn order(a: &(Vec<&str>, bool), b: &(Vec<&str>, bool)) -> Ordering {
     for i in 0.. {
@@ -1026,7 +1468,7 @@ fn order(a: &(Vec<&str>, bool), b: &(Vec<&str>, bool)) -> Ordering {
             (Some(x), Some(y)) => {
                 let a_dir = i + 1 < a.0.len() || a.1;
                 let b_dir = i + 1 < b.0.len() || b.1;
-                return b_dir.cmp(&a_dir).then_with(|| x.to_lowercase().cmp(&y.to_lowercase())).then_with(|| x.cmp(y));
+                return b_dir.cmp(&a_dir).then_with(|| natural_cmp(x, y));
             }
         }
     }
@@ -1159,6 +1601,7 @@ impl Listing {
                 }
             }
             self.sync_folder_stats();
+            self.sync_grid_root();
             return;
         }
         if self.cheap {
@@ -1181,6 +1624,7 @@ impl Listing {
                 self.whole = complete;
                 (self.rows, self.tally) = rows(&first, complete);
                 self.shown();
+                self.sync_grid_root();
             }
             // Once read (and counted) for good, the entries are only kept as rows. (Not for a
             // single file, whose row gets its size below.)
@@ -1228,6 +1672,15 @@ impl Listing {
                 row.size = "\u{2026}".to_string();
             }
         }
+        for item in &mut tree.grid_items {
+            if !item.is_dir || item.is_link {
+                continue;
+            }
+            if let Some(st) = stats.get(&item.rel) {
+                let plus = if st.truncated { "+" } else { "" };
+                item.size = format!("{}{plus}", size_text(st.bytes));
+            }
+        }
     }
 
     /// Loads direct children of real filesystem folder row `at` and inserts them indented under it.
@@ -1250,11 +1703,7 @@ impl Listing {
             self.rows[at].no_arrow = true;
             return;
         };
-        children.sort_by(|a, b| {
-            b.entry.is_dir.cmp(&a.entry.is_dir)
-                .then_with(|| a.entry.name.to_lowercase().cmp(&b.entry.name.to_lowercase()))
-                .then_with(|| a.entry.name.cmp(&b.entry.name))
-        });
+        children.sort_by(|a, b| b.entry.is_dir.cmp(&a.entry.is_dir).then_with(|| natural_cmp(&a.entry.name, &b.entry.name)));
         let state = scan.state.lock().unwrap_or_else(|p| p.into_inner());
         let stats = &state.stats;
         let mut links = scan.links.lock().unwrap_or_else(|p| p.into_inner());
@@ -1263,7 +1712,7 @@ impl Listing {
             let e = child.entry;
             let rel = format!("{parent_path}/{}", e.name);
             let is_link = child.is_link;
-            if e.is_dir && is_link {
+            if is_link {
                 links.insert(rel.clone());
             }
             let (size, no_arrow) = if e.is_dir {
@@ -1545,20 +1994,31 @@ impl Document for Listing {
         }
     }
 
-    // Even when previewing an extracted text file from an archive, `shown.path()` is the archive.
     fn edit_offered(&self) -> bool {
-        false
+        match &self.inside {
+            Some(i) if matches!(i.file, InsideFile::Disk(_)) => i.doc.edit_offered(),
+            _ => false,
+        }
     }
 
     fn view(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
         if let Some(inside) = &mut self.inside {
+            let is_folder = self.folder.is_some();
+            let pos = inside.pos;
             let mut f = inside.doc.view(vp, m);
             if !vp.text_only {
-                inside.button = back_button(&mut f, vp, m);
+                inside.button = back_button(&mut f, vp, m, is_folder, pos);
             }
             return f;
         }
         self.catch_up();
+        if self.is_grid() {
+            return self.view_grid(vp, m);
+        }
+        if let Some(tree) = &mut self.folder {
+            tree.grid_toggle = None;
+            tree.grid_back = None;
+        }
         let footer = self.footer();
         let show_all = self.can_show_all();
         self.show_all = None;
@@ -1610,7 +2070,17 @@ impl Document for Listing {
         // A summary line and the column names above the rows, once there are rows.
         if !self.rows.is_empty() && vp.scroll_y < top {
             let y = pad - vp.scroll_y;
-            f.text(Rect::new(pad, y, (vp.width - 2 * pad).max(0), row_h), self.summary(), style.colored(colors.soft));
+            let toggle_rect = if self.folder.is_some() && self.ctx.is_some() && !vp.text_only {
+                let r = draw_grid_toggle(&mut f, vp, m, vp.width - pad, y, row_h, false);
+                if let Some(tree) = &mut self.folder {
+                    tree.grid_toggle = Some(r);
+                }
+                Some(r)
+            } else {
+                None
+            };
+            let summary_w = toggle_rect.map_or((vp.width - 2 * pad).max(0), |r| (r.x - pad - vp.px(8)).max(0));
+            f.text(Rect::new(pad, y, summary_w, row_h), self.summary(), style.colored(colors.soft));
             let y = y + row_h;
             f.text(Rect::new(pad, y, name_w, row_h), "Name", dim);
             f.text(Rect::new(size_x, y, size_w, row_h), "Size", TextStyle { align: Align::Right, ..dim });
@@ -1697,8 +2167,8 @@ impl Document for Listing {
         f
     }
 
-    /// A click on a folder's row opens or closes it; on a file's, previews it in the
-    /// listing's place, where the Back button returns to the listing as it was.
+    /// A click on a folder's row opens or closes it (or drills into it in Grid mode); on a
+    /// file's, previews it in the listing's place, where Back or Esc returns as it was.
     fn click(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<Viewport> {
         if let Some(inside) = &mut self.inside {
             let b = inside.button;
@@ -1708,6 +2178,39 @@ impl Document for Listing {
                 return Some(back);
             }
             return inside.doc.click(vp, m, x, y);
+        }
+        if self.folder.as_ref().and_then(|f| f.grid_toggle).is_some_and(|r| inside(r, x, y)) {
+            let next = !self.is_grid();
+            self.set_grid_mode(next, true);
+            return Some(vp.scrolled(0, 0));
+        }
+        if self.is_grid() {
+            if self.folder.as_ref().and_then(|f| f.grid_back).is_some_and(|r| inside(r, x, y)) {
+                return self.go_back_one();
+            }
+            if self.show_all.is_some_and(|r| inside(r, x, y)) {
+                self.show_all();
+                return Some(*vp);
+            }
+            let idx = self.grid_tile_at(vp, m, x, y)?;
+            let item = self.folder.as_ref()?.grid_items.get(idx)?.clone();
+            if item.is_dir {
+                if item.is_link {
+                    return None;
+                }
+                let prev_dir = self.folder.as_ref()?.grid_dir.clone();
+                if self.load_grid_dir(&item.rel) {
+                    if let Some(tree) = &mut self.folder {
+                        tree.grid_stack.push((prev_dir, *vp));
+                    }
+                    return Some(vp.scrolled(0, 0));
+                }
+                return None;
+            }
+            let siblings = self.sibling_files();
+            let pos = siblings.iter().position(|(p, _)| *p == item.rel).map(|i| (i + 1, siblings.len()));
+            self.open_inside_entry(item.rel, item.name, pos, *vp);
+            return Some(vp.scrolled(0, 0).zoomed(1.0));
         }
         if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
             return None;
@@ -1722,7 +2225,7 @@ impl Document for Listing {
                 return None;
             }
             self.open_inside(at, vp);
-            return Some(vp.scrolled(0, 0));
+            return Some(vp.scrolled(0, 0).zoomed(1.0));
         }
         let path = self.rows[at].path.clone();
         let open = !self.opens[at];
@@ -1735,9 +2238,9 @@ impl Document for Listing {
     }
 
     /// Ctrl+click picks a row (or drops it), Shift+click picks a run of rows; the bar at the
-    /// bottom then offers "Copy to...".
+    /// bottom then offers "Copy to..." (archives only).
     fn click_with(&mut self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32, ctrl: bool, shift: bool) -> Option<Viewport> {
-        if self.inside.is_some() || !self.opens_files() {
+        if self.inside.is_some() || self.extract.is_none() || self.late_size {
             return self.click(vp, m, x, y);
         }
         if let Some((copy, clear, bar)) = self.bar {
@@ -1767,6 +2270,20 @@ impl Document for Listing {
             let b = inside.button;
             return (x >= b.x && x < b.right() && y >= b.y && y < b.bottom()) || inside.doc.clickable_at(vp, m, x, y);
         }
+        if self.folder.as_ref().and_then(|f| f.grid_toggle).is_some_and(|r| inside(r, x, y)) {
+            return true;
+        }
+        if self.is_grid() {
+            if self.folder.as_ref().and_then(|f| f.grid_back).is_some_and(|r| inside(r, x, y)) {
+                return true;
+            }
+            if self.show_all.is_some_and(|r| inside(r, x, y)) {
+                return true;
+            }
+            return self.grid_tile_at(vp, m, x, y).is_some_and(|idx| {
+                self.folder.as_ref().and_then(|f| f.grid_items.get(idx)).is_some_and(|i| !i.is_dir || !i.is_link)
+            });
+        }
         if self.bar.is_some_and(|(_, _, bar)| inside(bar, x, y)) {
             return true;
         }
@@ -1789,8 +2306,10 @@ impl Document for Listing {
     }
 
     fn selectable(&mut self) -> Selectable<'_> {
+        let grid = self.is_grid();
         match &mut self.inside {
             Some(i) => i.doc.selectable(),
+            None if grid => Selectable::Nothing,
             None => Selectable::Text,
         }
     }
@@ -1815,12 +2334,38 @@ impl Document for Listing {
         self.inside.as_ref().and_then(|i| i.doc.page_at(vp))
     }
 
+    fn page_count(&self) -> Option<usize> {
+        self.inside.as_ref().and_then(|i| i.doc.page_count())
+    }
+
+    fn page_shape(&self, page: usize) -> Option<(f32, f32)> {
+        self.inside.as_ref().and_then(|i| i.doc.page_shape(page))
+    }
+
+    fn draw_thumbnail(&mut self, f: &mut Frame, page: usize, rect: Rect, m: &dyn Measure) {
+        if let Some(i) = &mut self.inside {
+            i.doc.draw_thumbnail(f, page, rect, m);
+        }
+    }
+
+    fn thumbnails_costly(&self) -> bool {
+        self.inside.as_ref().is_some_and(|i| i.doc.thumbnails_costly())
+    }
+
     fn page_scroll(&self, vp: &Viewport, page: usize) -> Option<i32> {
         self.inside.as_ref().and_then(|i| i.doc.page_scroll(vp, page))
     }
 
     fn media_key(&mut self, key: super::media::PlayKey) -> bool {
         self.inside.as_mut().is_some_and(|i| i.doc.media_key(key))
+    }
+
+    fn drag(&mut self, vp: &Viewport, x: i32, y: i32) -> bool {
+        self.inside.as_mut().is_some_and(|i| i.doc.drag(vp, x, y))
+    }
+
+    fn take_volume(&mut self) -> Option<u8> {
+        self.inside.as_mut().and_then(|i| i.doc.take_volume())
     }
 
     fn repaint_after(&self) -> Option<u32> {
@@ -1830,15 +2375,80 @@ impl Document for Listing {
     fn servers_answered(&mut self, ask: u32, yes: bool) -> bool {
         self.inside.as_mut().is_some_and(|i| i.doc.servers_answered(ask, yes))
     }
+
+    fn active_path(&self) -> Option<PathBuf> {
+        if let Some(inside) = &self.inside {
+            if let Some(nested) = inside.doc.active_path() {
+                return Some(nested);
+            }
+            return match &inside.file {
+                InsideFile::Disk(p) => Some(p.clone()),
+                InsideFile::Temp(_) | InsideFile::None => None,
+            };
+        }
+        if let Some(tree) = self.folder.as_ref().filter(|f| f.grid && !f.grid_dir.is_empty()) {
+            return join_rel(&tree.root, &tree.grid_dir).ok();
+        }
+        None
+    }
+
+    fn active_breadcrumb(&self) -> Option<String> {
+        if let Some(inside) = &self.inside {
+            let own = if inside.rel_path.is_empty() { inside.name.clone() } else { fmt_rel(&inside.rel_path) };
+            return match inside.doc.active_breadcrumb() {
+                Some(nested) if !nested.is_empty() => Some(format!("{own} \u{203A} {nested}")),
+                _ => Some(own),
+            };
+        }
+        if let Some(tree) = self.folder.as_ref().filter(|f| f.grid && !f.grid_dir.is_empty()) {
+            return Some(fmt_rel(&tree.grid_dir));
+        }
+        None
+    }
+
+    fn is_inside(&self) -> bool {
+        self.inside.is_some() || self.folder.as_ref().is_some_and(|f| f.grid && !f.grid_dir.is_empty())
+    }
+
+    fn step_inside(&mut self, delta: isize, vp: &Viewport) -> Option<Viewport> {
+        self.step_inside_file(delta, vp)
+    }
+
+    fn go_back(&mut self) -> Option<Viewport> {
+        self.go_back_one()
+    }
+
+    fn set_grid(&mut self, on: bool) -> bool {
+        self.set_grid_mode(on, false)
+    }
+
+    fn toggle_grid(&mut self) -> Option<bool> {
+        if self.inside.is_some() || self.folder.is_none() || self.ctx.is_none() {
+            return None;
+        }
+        let next = !self.is_grid();
+        self.set_grid_mode(next, false).then_some(next)
+    }
+
+    fn take_grid_change(&mut self) -> Option<bool> {
+        self.folder.as_mut().and_then(|f| f.grid_changed.take())
+    }
 }
 
-/// The "Back" button over a file previewed from the archive: top centre, like a tab, so it
-/// stays clear of a PDF's page label (top left), the Pin and Fill/Fit buttons (top right) and
+/// The "Back" button over a file previewed from an archive or folder: top centre, like a tab, so
+/// it stays clear of a PDF's page label (top left), the Pin and Fill/Fit buttons (top right) and
 /// a workbook's sheet tabs (bottom). Returns where it was drawn.
-fn back_button(f: &mut Frame, vp: &Viewport, m: &dyn Measure) -> Rect {
+fn back_button(f: &mut Frame, vp: &Viewport, m: &dyn Measure, is_folder: bool, pos: Option<(usize, usize)>) -> Rect {
     let style = TextStyle::sized(vp.px(12)).colored(Color::hex(0xFFFFFF));
-    let text = "\u{2039}  Back to the archive";
-    let w = m.text_width(text, &style) + vp.px(20);
+    let text = if is_folder {
+        match pos {
+            Some((i, n)) if n > 1 => format!("\u{2039}  Back to the folder  ({i} / {n})"),
+            _ => "\u{2039}  Back to the folder".to_string(),
+        }
+    } else {
+        "\u{2039}  Back to the archive".to_string()
+    };
+    let w = m.text_width(&text, &style) + vp.px(20);
     let h = m.line_height(&style) + vp.px(8);
     let r = Rect::new((vp.width - w) / 2, vp.px(8), w, h);
     f.fill(r, Color::hex(0x2B2B2B));
@@ -1846,8 +2456,77 @@ fn back_button(f: &mut Frame, vp: &Viewport, m: &dyn Measure) -> Rect {
     r
 }
 
+/// Draws the segmented `List | Grid` button right-aligned at `right`, vertically centered in `row_h`.
+fn draw_grid_toggle(f: &mut Frame, vp: &Viewport, m: &dyn Measure, right: i32, y: i32, row_h: i32, grid: bool) -> Rect {
+    let colors = theme::surround();
+    let dark = theme::is_dark();
+    let st = TextStyle::sized(vp.px(11)).colored(colors.dim);
+    let active_st = TextStyle::sized(vp.px(11)).colored(colors.text);
+    let pad_x = vp.px(8);
+    let list_w = m.text_width("List", &active_st) + 2 * pad_x;
+    let grid_w = m.text_width("Grid", &active_st) + 2 * pad_x;
+    let h = (m.line_height(&st) + vp.px(6)).min(row_h);
+    let w = list_w + grid_w;
+    let r = Rect::new((right - w).max(0), y + (row_h - h) / 2, w, h);
+    let bg = mix(colors.bg, colors.text, if dark { 0.08 } else { 0.06 });
+    let active_bg = mix(colors.bg, colors.text, if dark { 0.22 } else { 0.16 });
+    f.fill(r, bg);
+    let list_r = Rect::new(r.x, r.y, list_w, h);
+    let grid_r = Rect::new(r.x + list_w, r.y, grid_w, h);
+    f.fill(if grid { grid_r } else { list_r }, active_bg);
+    let ty = r.y + (h - m.line_height(&st)) / 2;
+    f.text(Rect::new(list_r.x + pad_x, ty, list_w - 2 * pad_x, h), "List", if grid { st } else { active_st });
+    f.text(Rect::new(grid_r.x + pad_x, ty, grid_w - 2 * pad_x, h), "Grid", if grid { active_st } else { st });
+    r
+}
+
 fn inside(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+/// Fits a `src_w x src_h` bitmap inside `box_r` preserving aspect ratio, centered, never enlarging.
+fn fit_thumb(box_r: Rect, src_w: i32, src_h: i32) -> Rect {
+    if src_w <= 0 || src_h <= 0 || box_r.w <= 0 || box_r.h <= 0 {
+        return box_r;
+    }
+    let scale = (box_r.w as f32 / src_w as f32).min(box_r.h as f32 / src_h as f32).min(1.0);
+    let w = ((src_w as f32 * scale).round() as i32).clamp(1, box_r.w);
+    let h = ((src_h as f32 * scale).round() as i32).clamp(1, box_r.h);
+    Rect::new(box_r.x + (box_r.w - w) / 2, box_r.y + (box_r.h - h) / 2, w, h)
+}
+
+/// Splits `name` into at most 2 lines fitting within `max_w` (ellipsizing line 2 if needed).
+fn wrap_tile_name(name: &str, max_w: i32, m: &dyn Measure, style: &TextStyle) -> (String, Option<String>) {
+    if max_w <= 0 || m.text_width(name, style) <= max_w {
+        return (name.to_string(), None);
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut split = 1usize;
+    for i in 1..=chars.len() {
+        let s: String = chars[..i].iter().collect();
+        if m.text_width(&s, style) > max_w {
+            break;
+        }
+        split = i;
+    }
+    let line1: String = chars[..split].iter().collect();
+    let rest: String = chars[split..].iter().collect();
+    if m.text_width(&rest, style) <= max_w {
+        return (line1, Some(rest));
+    }
+    let rest_chars: Vec<char> = rest.chars().collect();
+    let mut take = 0usize;
+    for i in 1..=rest_chars.len() {
+        let mut s: String = rest_chars[..i].iter().collect();
+        s.push('\u{2026}');
+        if m.text_width(&s, style) > max_w {
+            break;
+        }
+        take = i;
+    }
+    let mut line2: String = rest_chars[..take].iter().collect();
+    line2.push('\u{2026}');
+    (line1, Some(line2))
 }
 
 /// Where the rows go in a viewport.
@@ -1858,6 +2537,21 @@ struct Layout {
     top: i32,
 }
 
+/// Grid geometry for a viewport (medium ~140px thumbnail boxes).
+struct GridLayout {
+    pad: i32,
+    gap: i32,
+    header_h: i32,
+    top: i32,
+    thumb_w: i32,
+    thumb_h: i32,
+    tile_pad: i32,
+    tile_w: i32,
+    tile_h: i32,
+    cols: usize,
+    left: i32,
+}
+
 impl Listing {
     fn layout(&self, vp: &Viewport, m: &dyn Measure) -> Layout {
         let style = TextStyle::sized(vp.px(12));
@@ -1865,6 +2559,220 @@ impl Listing {
         let row_h = m.line_height(&style) + vp.px(6);
         let head_h = if self.rows.is_empty() { 0 } else { 2 * row_h + vp.px(4) };
         Layout { pad, row_h, top: pad + head_h }
+    }
+
+    fn grid_layout(&self, vp: &Viewport, m: &dyn Measure) -> GridLayout {
+        let style = TextStyle::sized(vp.px(12));
+        let label_style = TextStyle::sized(vp.px(11));
+        let pad = vp.px(16);
+        let gap = vp.px(12);
+        let row_h = m.line_height(&style) + vp.px(6);
+        let header_h = row_h + vp.px(16);
+        let top = header_h + vp.px(12);
+        let thumb_w = vp.px(140);
+        let thumb_h = vp.px(112);
+        let tile_pad = vp.px(6);
+        let label_h = m.line_height(&label_style) * 2 + vp.px(4);
+        let tile_w = thumb_w + 2 * tile_pad;
+        let tile_h = tile_pad + thumb_h + vp.px(4) + label_h + tile_pad;
+        let avail = (vp.width - 2 * pad).max(tile_w);
+        let cols = ((avail + gap) / (tile_w + gap)).max(1) as usize;
+        let grid_w = cols as i32 * tile_w + (cols as i32 - 1) * gap;
+        let left = ((vp.width - grid_w) / 2).max(pad);
+        GridLayout { pad, gap, header_h, top, thumb_w, thumb_h, tile_pad, tile_w, tile_h, cols, left }
+    }
+
+    fn grid_tile_at(&self, vp: &Viewport, m: &dyn Measure, x: i32, y: i32) -> Option<usize> {
+        let gl = self.grid_layout(vp, m);
+        if y < gl.header_h {
+            return None;
+        }
+        let gx = x - gl.left;
+        let gy = y + vp.scroll_y - gl.top;
+        if gx < 0 || gy < 0 {
+            return None;
+        }
+        let step_x = gl.tile_w + gl.gap;
+        let step_y = gl.tile_h + gl.gap;
+        let col = (gx / step_x) as usize;
+        let row = (gy / step_y) as usize;
+        if col >= gl.cols || (gx % step_x) >= gl.tile_w || (gy % step_y) >= gl.tile_h {
+            return None;
+        }
+        let idx = row * gl.cols + col;
+        let len = self.folder.as_ref()?.grid_items.len();
+        (idx < len).then_some(idx)
+    }
+
+    fn view_grid(&mut self, vp: &Viewport, m: &dyn Measure) -> Frame {
+        self.sync_grid_root();
+        let show_all = self.folder.as_ref().is_some_and(|f| f.grid_dir.is_empty()) && self.can_show_all();
+        let footer = if self.folder.as_ref().is_some_and(|f| f.grid_dir.is_empty()) { self.footer() } else { None };
+        self.show_all = None;
+        self.bar = None;
+
+        let colors = theme::surround();
+        let dark = theme::is_dark();
+        let style = TextStyle::sized(vp.px(12)).colored(colors.text);
+        let label_style = TextStyle::sized(vp.px(11)).colored(colors.text);
+        let dim = TextStyle::sized(vp.px(11)).colored(colors.dim);
+        let folder_color = if dark { Color::hex(0xD8A545) } else { Color::hex(0xE0A93A) };
+        let card_bg = mix(colors.bg, colors.text, if dark { 0.055 } else { 0.04 });
+        let box_bg = mix(colors.bg, colors.text, if dark { 0.09 } else { 0.065 });
+        let rule = mix(colors.bg, colors.text, 0.18);
+        let gl = self.grid_layout(vp, m);
+
+        let items = self.folder.as_ref().map(|f| f.grid_items.clone()).unwrap_or_default();
+        let grid_dir = self.folder.as_ref().map(|f| f.grid_dir.clone()).unwrap_or_default();
+        let root = self.folder.as_ref().map(|f| f.root.clone()).unwrap_or_default();
+        let total_rows = items.len().div_ceil(gl.cols);
+        let step_y = gl.tile_h + gl.gap;
+        let footer_h = if footer.is_some() || items.is_empty() { m.line_height(&style) + vp.px(16) } else { 0 };
+        let content_h = if total_rows == 0 { 0 } else { total_rows as i32 * gl.tile_h + (total_rows as i32 - 1) * gl.gap };
+        let extent = Size { width: vp.width, height: gl.top + content_h + footer_h + gl.pad };
+        let steps = Steps { line_x: gl.tile_w, line_y: step_y / 2, page_y: (vp.height - gl.header_h).max(step_y), wheel_y: step_y };
+        let mut f = Frame::new(colors.bg, extent, steps);
+
+        let first_row = ((vp.scroll_y - gl.top).max(0) / step_y) as usize;
+        let last_row = (((vp.scroll_y + vp.height - gl.top).max(0) / step_y) as usize + 1).min(total_rows);
+        let preload_end = (last_row + 1).min(total_rows);
+        let thumb_max = Size { width: gl.thumb_w, height: gl.thumb_h };
+        let mut wanted: Vec<ThumbRequest> = Vec::new();
+        let label_lh = m.line_height(&label_style);
+
+        if let Some(tree) = &self.folder {
+            let mut st = tree.thumbs.state.lock().unwrap_or_else(|p| p.into_inner());
+            for row in first_row..preload_end {
+                for col in 0..gl.cols {
+                    let idx = row * gl.cols + col;
+                    let Some(item) = items.get(idx) else { break };
+                    let visible = row < last_row;
+                    let tile_x = gl.left + col as i32 * (gl.tile_w + gl.gap);
+                    let tile_y = gl.top + row as i32 * step_y - vp.scroll_y;
+                    let thumb_r = Rect::new(tile_x + gl.tile_pad, tile_y + gl.tile_pad, gl.thumb_w, gl.thumb_h);
+                    let mut cached_bmp: Option<Arc<Bitmap>> = None;
+                    if !item.is_dir && !item.is_link && is_thumb_ext(&item.name) {
+                        let key = (item.rel.clone(), thumb_max.width, thumb_max.height, dark);
+                        if st.cache.contains_key(&key) {
+                            st.tick = st.tick.wrapping_add(1);
+                            let tick = st.tick;
+                            if let Some(entry) = st.cache.get_mut(&key) {
+                                entry.used = tick;
+                                if let ThumbEntry::Ready(bmp) = &entry.entry {
+                                    cached_bmp = Some(Arc::clone(bmp));
+                                }
+                            }
+                        } else if wanted.len() < 64 {
+                            if let Ok(path) = join_rel(&root, &item.rel) {
+                                wanted.push(ThumbRequest { rel: item.rel.clone(), path, max: thumb_max, bg: box_bg, dark });
+                            }
+                        }
+                    }
+                    if !visible {
+                        continue;
+                    }
+                    f.fill(Rect::new(tile_x, tile_y, gl.tile_w, gl.tile_h), card_bg);
+                    f.fill(thumb_r, box_bg);
+                    if item.is_dir {
+                        let fw = vp.px(48);
+                        let fh = vp.px(38);
+                        folder_icon(&mut f, Rect::new(thumb_r.x + (thumb_r.w - fw) / 2, thumb_r.y + (thumb_r.h - fh) / 2 - vp.px(4), fw, fh), folder_color);
+                        if !item.size.is_empty() {
+                            f.text(Rect::new(thumb_r.x + vp.px(4), thumb_r.bottom() - label_lh - vp.px(2), thumb_r.w - vp.px(8), label_lh), item.size.clone(), TextStyle { align: Align::Center, ..dim });
+                        }
+                    } else if let Some(bmp) = cached_bmp {
+                        let fitted = fit_thumb(thumb_r, bmp.width, bmp.height);
+                        f.items.push(Item::Bitmap { rect: fitted, bitmap: bmp });
+                    } else {
+                        let iw = vp.px(30);
+                        let ih = vp.px(38);
+                        file_icon(&mut f, Rect::new(thumb_r.x + (thumb_r.w - iw) / 2, thumb_r.y + (thumb_r.h - ih) / 2 - vp.px(8), iw, ih), colors.dim, vp.px(2));
+                        let ext = super::extension(Path::new(&item.name)).to_ascii_uppercase();
+                        if !ext.is_empty() && ext.len() <= 6 {
+                            f.text(Rect::new(thumb_r.x + vp.px(4), thumb_r.y + (thumb_r.h + ih) / 2 - vp.px(2), thumb_r.w - vp.px(8), label_lh), ext, TextStyle { align: Align::Center, bold: true, ..dim });
+                        }
+                    }
+                    let (l1, l2) = wrap_tile_name(&item.name, gl.thumb_w, m, &label_style);
+                    let ly = thumb_r.bottom() + vp.px(4);
+                    let centered = TextStyle { align: Align::Center, ..label_style };
+                    f.text(Rect::new(thumb_r.x, ly, gl.thumb_w, label_lh), l1, centered);
+                    if let Some(l2) = l2 {
+                        f.text(Rect::new(thumb_r.x, ly + label_lh, gl.thumb_w, label_lh), l2, centered);
+                    }
+                }
+            }
+            if !wanted.is_empty() {
+                st.wanted = wanted;
+                if !st.worker_running {
+                    st.worker_running = true;
+                    tree.thumbs.stop.store(false, Relaxed);
+                    if let Some(ctx) = self.ctx.clone() {
+                        let pool = Arc::clone(&tree.thumbs);
+                        let wake = self.bg.wake;
+                        drop(st);
+                        start(self.bg, move || decode_thumbs(&pool, &ctx, wake));
+                    } else {
+                        st.worker_running = false;
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            f.text(Rect::new(gl.pad, gl.top + vp.px(4), (vp.width - 2 * gl.pad).max(0), m.line_height(&style) + vp.px(4)), self.empty, dim);
+        } else if let Some(text) = &footer {
+            let fy = gl.top + content_h + vp.px(12) - vp.scroll_y;
+            let row_h = m.line_height(&style) + vp.px(6);
+            f.text(Rect::new(gl.pad, fy, (vp.width - 2 * gl.pad).max(0), row_h), text.clone(), dim);
+            if show_all && !vp.text_only {
+                let link = TextStyle { underline: true, ..style.colored(theme::palette().link) };
+                let x = gl.pad + m.text_width(text, &dim) + vp.px(12);
+                let w = m.text_width(SHOW_ALL, &link);
+                f.text(Rect::new(x, fy, w, row_h), SHOW_ALL, link);
+                self.show_all = Some(Rect::new(x - vp.px(4), fy, w + vp.px(8), row_h));
+            }
+        }
+
+        // Fixed header bar drawn last so scrolled tiles clip cleanly beneath it.
+        f.fill(Rect::new(0, 0, vp.width, gl.header_h), colors.bg);
+        f.fill(Rect::new(gl.pad, gl.header_h - vp.px(1), (vp.width - 2 * gl.pad).max(0), vp.px(1)), rule);
+        let hy = vp.px(8);
+        let row_h = gl.header_h - vp.px(16);
+        let toggle_rect = if !vp.text_only {
+            let r = draw_grid_toggle(&mut f, vp, m, vp.width - gl.pad, hy, row_h, true);
+            if let Some(tree) = &mut self.folder {
+                tree.grid_toggle = Some(r);
+            }
+            Some(r)
+        } else {
+            None
+        };
+        let mut left_x = gl.pad;
+        if let Some(tree) = &mut self.folder {
+            tree.grid_back = None;
+        }
+        if !grid_dir.is_empty() && !vp.text_only {
+            let back_st = style;
+            let label = "\u{2039} Back";
+            let bw = m.text_width(label, &back_st) + vp.px(16);
+            let bh = (m.line_height(&back_st) + vp.px(6)).min(row_h);
+            let br = Rect::new(left_x, hy + (row_h - bh) / 2, bw, bh);
+            f.fill(br, mix(colors.bg, colors.text, if dark { 0.14 } else { 0.10 }));
+            f.text(Rect::new(br.x + vp.px(8), br.y + (bh - m.line_height(&back_st)) / 2, bw - vp.px(16), bh), label, back_st);
+            if let Some(tree) = &mut self.folder {
+                tree.grid_back = Some(br);
+            }
+            left_x = br.right() + vp.px(10);
+        }
+        let header_text = if grid_dir.is_empty() {
+            self.summary()
+        } else {
+            let n = items.len();
+            format!("{} ({n} {})", fmt_rel(&grid_dir), if n == 1 { "item" } else { "items" })
+        };
+        let right_edge = toggle_rect.map_or(vp.width - gl.pad, |r| r.x - vp.px(8));
+        f.text(Rect::new(left_x, hy + vp.px(2), (right_edge - left_x).max(0), row_h), header_text, style.colored(colors.soft));
+        f
     }
 }
 
@@ -1886,7 +2794,7 @@ fn arrow(f: &mut Frame, cx: i32, cy: i32, s: i32, open: bool, color: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::{natural_cmp, safe_name, ThumbEntry, ThumbState, MAX_THUMB_CACHE_BYTES};
 
     #[test]
     fn device_names_get_a_prefix() {
@@ -1908,5 +2816,37 @@ mod tests {
         assert_eq!(no_ext.chars().count(), 120);
         let wide = safe_name(&format!("{}.jpg", "é".repeat(200)));
         assert!(wide.ends_with(".jpg") && wide.chars().count() <= 120);
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers_case_blind_without_overflow() {
+        let mut names = vec!["10.jpg", "2.jpg", "0.jpg", "11.jpg", "1.jpg", "20.jpg", "3.jpg"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["0.jpg", "1.jpg", "2.jpg", "3.jpg", "10.jpg", "11.jpg", "20.jpg"]);
+
+        let mut chap = vec!["Chap 10", "chap 2", "Chap 02", "CHAP 1"];
+        chap.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(chap, vec!["CHAP 1", "chap 2", "Chap 02", "Chap 10"]);
+
+        // Arbitrarily long digit runs (> u64::MAX) never panic or overflow.
+        let a = "img_99999999999999999999999999999999999999998.jpg";
+        let b = "img_99999999999999999999999999999999999999999.jpg";
+        assert_eq!(natural_cmp(a, b), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn thumb_cache_evicts_lru_within_cap_and_clears_completely() {
+        let mut st = ThumbState::default();
+        let chunk = MAX_THUMB_CACHE_BYTES / 3;
+        for i in 0..8 {
+            st.insert((format!("{i}.png"), 140, 112, false), ThumbEntry::Failed, chunk);
+            assert!(st.bytes <= MAX_THUMB_CACHE_BYTES, "bytes {} exceeded cap {}", st.bytes, MAX_THUMB_CACHE_BYTES);
+        }
+        assert!(st.cache.len() <= 3, "only recent entries fit: {}", st.cache.len());
+        assert!(!st.cache.contains_key(&("0.png".to_string(), 140, 112, false)), "oldest evicted");
+        assert!(st.cache.contains_key(&("7.png".to_string(), 140, 112, false)), "newest retained");
+        st.clear();
+        assert_eq!(st.bytes, 0);
+        assert!(st.cache.is_empty());
     }
 }

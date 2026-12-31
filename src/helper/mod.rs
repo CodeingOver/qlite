@@ -313,6 +313,9 @@ fn applied(before: &Settings, after: &Settings) -> Vec<Action> {
     if before.close_on_blur != after.close_on_blur {
         actions.push(Action::PushCloseOnBlur(after.close_on_blur));
     }
+    if before.folder_grid != after.folder_grid {
+        actions.push(Action::PushFolderGrid(after.folder_grid));
+    }
     for &(key, _) in VIEWS {
         let mode = after.view_mode(key);
         if before.view_mode(key) != mode {
@@ -448,6 +451,8 @@ pub enum Action {
     PushAlwaysOnTop(bool),
     /// Tell every open Preview whether clicking outside closes it.
     PushCloseOnBlur(bool),
+    /// Tells every open Preview whether folder previews use thumbnail grid mode.
+    PushFolderGrid(bool),
     /// Ask the shell to move selection in the last active file manager, reporting
     /// [`Event::Selected`] if it gave a path.
     StepSelection(crate::handover::StepDir),
@@ -605,6 +610,10 @@ impl Helper {
                 Change::View(key, mode) => {
                     self.settings.set_view_mode(key, mode);
                     vec![Action::SaveSetting(change), Action::PushView(key, mode)]
+                }
+                Change::FolderGrid(on) => {
+                    self.settings.folder_grid = on;
+                    vec![Action::SaveSetting(change), Action::PushFolderGrid(on)]
                 }
                 _ => vec![Action::SaveSetting(change)],
             },

@@ -230,6 +230,8 @@ image = "fit"   # single pictures; fill scrolls a tall screenshot at window widt
 # A strip of page thumbnails on the left of PDFs, slide decks and multi-page TIFFs (when the
 # window is wide enough); click one to go to that page. T in a Preview hides or shows it.
 thumbnails = true
+# Show folders as a thumbnail grid instead of a list. G in a folder Preview switches it.
+folder_grid = false
 # Show qlite's icon in the system tray. When false, launch qlite.exe again to open Settings.
 tray_icon = true
 # Keep Preview windows above other windows (like always-on-top). When false, Preview opens in
@@ -385,6 +387,8 @@ pub struct Settings {
     /// Whether paged files (PDF, slides, multi-page TIFF) show a strip of page thumbnails on
     /// the left. T in a Preview switches it.
     pub thumbnails: bool,
+    /// Whether folder previews open in thumbnail grid mode (G switches it).
+    pub folder_grid: bool,
     /// Whether the Helper shows its icon in the system tray.
     pub tray_icon: bool,
     /// Whether Preview windows stay above other windows (PowerToys Peek style toggle).
@@ -433,6 +437,7 @@ impl Default for Settings {
             container_only: false,
             shield: false,
             thumbnails: true,
+            folder_grid: false,
             tray_icon: true,
             always_on_top: true,
             close_on_blur: false,
@@ -545,6 +550,7 @@ impl Settings {
             program_hash: self.program_hash,
             virustotal: self.virustotal,
             trusted_servers: self.trusted_servers.clone(),
+            folder_grid: self.folder_grid,
             ..OpenContext::default()
         }
     }
@@ -826,6 +832,7 @@ const FIELDS: &[Field] = &[
         },
     },
     flag!("view", "thumbnails", thumbnails),
+    flag!("view", "folder_grid", folder_grid),
     flag!("view", "tray_icon", tray_icon),
     flag!("view", "always_on_top", always_on_top),
     flag!("view", "close_on_blur", close_on_blur),
@@ -1605,6 +1612,8 @@ pub enum Change {
     Volume(u8),
     /// Page thumbnails shown or hidden with T.
     Thumbnails(bool),
+    /// Folder thumbnail grid shown or hidden with G or header toggle.
+    FolderGrid(bool),
 }
 
 impl Change {
@@ -1616,6 +1625,7 @@ impl Change {
             Change::Theme(choice) => vec![Edit::Set { section: "view", key: "theme", value: quoted(choice.name()) }],
             Change::Volume(v) => vec![Edit::Set { section: "media", key: "volume", value: v.min(MAX_VOLUME).to_string() }],
             Change::Thumbnails(on) => vec![Edit::Set { section: "view", key: "thumbnails", value: on.to_string() }],
+            Change::FolderGrid(on) => vec![Edit::Set { section: "view", key: "folder_grid", value: on.to_string() }],
         }
     }
 

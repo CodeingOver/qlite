@@ -107,15 +107,39 @@ impl ShownFile {
         &self.path
     }
 
+    /// Path of the active on-disk item: a viewed child file or drilled-down subfolder inside a
+    /// previewed folder, else the root preview path.
+    pub fn active_path(&self) -> std::borrow::Cow<'_, Path> {
+        match self.preview.document().active_path() {
+            Some(p) => std::borrow::Cow::Owned(p),
+            None => std::borrow::Cow::Borrowed(&self.path),
+        }
+    }
+
     /// The file's name.
     pub fn title(&self) -> &str {
         &self.title
     }
 
+    /// Display title for the title bar, including breadcrumb when viewing an inner item
+    /// (e.g. `"Araga Kiwi › 0.jpg"`).
+    pub fn display_title(&self) -> String {
+        match self.preview.document().active_breadcrumb() {
+            Some(sub) if !sub.is_empty() => format!("{} \u{203A} {sub}", self.title),
+            _ => self.title.clone(),
+        }
+    }
+
     /// The window's title bar text.
     pub fn window_title(&self) -> String {
         let pin = if self.pinned { "Pinned: " } else { "" };
-        format!("{pin}{} - qlite", self.title)
+        format!("{pin}{} - qlite", self.display_title())
+    }
+
+    /// Updates `[view] folder_grid` for future folder opens and applies it to the open folder.
+    pub fn set_folder_grid(&mut self, on: bool) -> bool {
+        self.ctx.folder_grid = on;
+        self.preview.set_grid(on)
     }
 
     pub fn pinned(&self) -> bool {

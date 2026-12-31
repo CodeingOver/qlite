@@ -278,3 +278,41 @@ fn rows_that_open_or_fold_on_a_click_say_so_for_the_mouse() {
     let (x, y) = spot(&mut doc, BACK);
     assert!(doc.clickable_at(&vp(), &FixedMeasure, x, y), "the Back button");
 }
+
+#[test]
+fn stepping_siblings_inside_a_zip_cleans_up_each_temp_copy() {
+    let dir = TempDir::new("inside-step-zip");
+    let p = dir.join("comic.zip");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, body) in [("10.txt", "page ten"), ("2.txt", "page two"), ("1.txt", "page one")] {
+        z.start_file(name, opts).unwrap();
+        z.write_all(body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+
+    let mut doc = open(&p);
+    assert!(click(&mut doc, "1.txt").is_some());
+    assert!(doc.is_inside());
+    assert_eq!(doc.active_path(), None, "archive temp copy never exposes active_path");
+    assert!(!doc.edit_offered(), "archive temp copy never offers Edit");
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("1.txt"));
+    assert_eq!(copies("1.txt"), 1);
+
+    // Step forward in natural sort order: 1.txt -> 2.txt -> 10.txt.
+    assert!(doc.step_inside(1, &vp()).is_some());
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("2.txt"));
+    assert!(texts(&mut doc).iter().any(|s| s.contains("page two")));
+    assert_eq!(copies("1.txt"), 0, "previous temp copy deleted on step");
+    assert_eq!(copies("2.txt"), 1);
+
+    assert!(doc.step_inside(1, &vp()).is_some());
+    assert_eq!(doc.active_breadcrumb().as_deref(), Some("10.txt"));
+    assert_eq!(copies("2.txt"), 0);
+    assert_eq!(copies("10.txt"), 1);
+    assert!(doc.step_inside(1, &vp()).is_none());
+
+    assert!(doc.go_back().is_some());
+    assert!(!doc.is_inside());
+    assert_eq!(copies("10.txt"), 0);
+}

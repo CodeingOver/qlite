@@ -23,7 +23,7 @@ fn open(path: &Path, ctx: &OpenContext) -> Result<Box<dyn Document>, String> {
     let again: listing::Again = Arc::new(move || list(&p, None));
     let root = path.to_path_buf();
     let list_sub: listing::ListSub = Arc::new(move |rel, limit| list_children(&root, rel, limit));
-    Ok(listing::new_folder(entries, list_sub, root_links, ctx, again))
+    Ok(listing::new_folder(path.to_path_buf(), entries, list_sub, root_links, ctx, again))
 }
 
 /// The folder's entries, in the order the directory gives them.
@@ -33,7 +33,7 @@ fn list(
 ) -> Result<Box<dyn listing::Entries>, String> {
     let entries = super::file_access::list_folder(path).map_err(|e| format!("This folder can't be read: {e}"))?;
     Ok(Box::new(Whole(entries.map(move |e| {
-        if e.is_dir && e.is_link {
+        if e.is_link {
             if let Some(links) = &links {
                 links.lock().unwrap_or_else(|p| p.into_inner()).insert(e.name.clone());
             }

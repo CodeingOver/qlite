@@ -91,8 +91,14 @@ fn always_on_top_and_close_on_blur_push_round_trip() {
     for on in [true, false] {
         assert_eq!(parse_push(&push_message(Pushed::AlwaysOnTop(on))), Some(Pushed::AlwaysOnTop(on)));
         assert_eq!(parse_push(&push_message(Pushed::CloseOnBlur(on))), Some(Pushed::CloseOnBlur(on)));
+        assert_eq!(parse_push(&push_message(Pushed::FolderGrid(on))), Some(Pushed::FolderGrid(on)));
+        let change = Change::FolderGrid(on);
+        assert_eq!(parse_save(&save_message(&change).unwrap()), Some(change));
     }
-    for bad in ["ontop:yes", "blur:1", "ontop:", "blur"] {
+    for bad in ["ontop:yes", "blur:1", "ontop:", "blur", "grid:yes", "grid:"] {
         assert_eq!(parse_push(bad), None, "{bad:?}");
+    }
+    for bad in ["folder_grid:yes", "folder_grid:1", "folder_grid:", "grid:true"] {
+        assert_eq!(parse_save(bad), None, "{bad:?}");
     }
 }

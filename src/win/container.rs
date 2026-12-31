@@ -633,6 +633,7 @@ pub fn serve(r: &FileRequest) -> Option<isize> {
                 // Either kind: what the file rule grants, and if that can't be opened, the folder.
                 granted if r.kind == FileKind::Any => carry_out(granted).or_else(|| match decide(FileKind::Folder, r, anchor.as_ref()) {
                     Grant::Open(folder) => open_shared(&folder).ok(),
+                    Grant::OpenSubfolder { root, path } => open_subfolder(&root, &path),
                     _ => None,
                 }),
                 granted => carry_out(granted),
@@ -710,8 +711,8 @@ fn plain(path: &str) -> String {
 /// handle, and where it really is).
 fn decide(kind: FileKind, r: &FileRequest, anchor: Option<&(File, PathBuf)>) -> Grant {
     let real = anchor.map(|(file, path)| {
-        // Whether it is a folder matters only to a folder request: one call saved otherwise.
-        let is_dir = matches!(kind, FileKind::Folder | FileKind::Any) && file.metadata().is_ok_and(|m| m.is_dir());
+        // Folder anchors may grant child files as well as subfolders.
+        let is_dir = matches!(kind, FileKind::File | FileKind::Folder | FileKind::Any) && file.metadata().is_ok_and(|m| m.is_dir());
         (path.to_string_lossy(), is_dir)
     });
     let anchor = real.as_ref().map(|(real, is_dir)| Anchor { real, is_dir: *is_dir });
@@ -724,28 +725,26 @@ fn carry_out(granted: Grant) -> Option<File> {
     match granted {
         Grant::Open(path) => open_shared(&path).ok(),
         Grant::OpenSubfolder { root, path } => open_subfolder(&root, &path),
+        Grant::OpenChildFile { root, path } => open_child_file(&root, &path),
         Grant::OpenBeside(path) => open_beside(&path),
         Grant::Picture { from, link } => open_picture(&from, &link),
         Grant::AskUser { .. } | Grant::Refuse(_) => None,
     }
 }
 
-/// Opens a subfolder strictly inside `root`, walking every intermediate segment with
-/// `FILE_FLAG_OPEN_REPARSE_POINT` (holding parent handles open without `FILE_SHARE_DELETE`
-/// during the walk) so neither an intermediate symlink/junction nor a TOCTOU swap can escape
-/// `root` or trigger outbound SMB authentication.
-fn open_subfolder(root: &Path, path: &Path) -> Option<File> {
+/// Walks every directory segment in `segments` strictly inside `root`, holding each opened
+/// handle without `FILE_SHARE_DELETE` and rejecting symlinks/junctions (`NAME_SURROGATE`) or
+/// any `final_path` that escapes `root`. Returns `(current_path, held_handles)`.
+fn walk_dirs_inside(root: &Path, root_str: &str, segments: &[&str]) -> Option<(PathBuf, Vec<File>)> {
     const NAME_SURROGATE: u32 = 0x2000_0000;
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const MAX_DEPTH: usize = 128;
-    let root_str = root.to_string_lossy();
-    let rel = grant::descendant_rel(&root_str, &path.to_string_lossy())?;
+    if segments.len() > MAX_DEPTH {
+        return None;
+    }
     let mut cur = root.to_path_buf();
-    let mut held: Vec<File> = Vec::new();
-    for seg in rel.split('\\') {
-        if held.len() >= MAX_DEPTH {
-            return None;
-        }
+    let mut held: Vec<File> = Vec::with_capacity(segments.len());
+    for seg in segments {
         cur.push(seg);
         let dir = std::fs::OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES.0)
@@ -763,10 +762,99 @@ fn open_subfolder(root: &Path, path: &Path) -> Option<File> {
             return None;
         }
         let real = final_path(&dir)?;
-        grant::descendant_rel(&root_str, &real.to_string_lossy())?;
+        grant::descendant_rel(root_str, &real.to_string_lossy())?;
         held.push(dir);
     }
+    Some((cur, held))
+}
+
+/// Opens a subfolder strictly inside `root`, walking every intermediate segment with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (holding parent handles open without `FILE_SHARE_DELETE`
+/// during the walk) so neither an intermediate symlink/junction nor a TOCTOU swap can escape
+/// `root` or trigger outbound SMB authentication.
+fn open_subfolder(root: &Path, path: &Path) -> Option<File> {
+    let root_str = root.to_string_lossy();
+    let rel = grant::descendant_rel(&root_str, &path.to_string_lossy())?;
+    let segs: Vec<&str> = rel.split('\\').collect();
+    let (_, mut held) = walk_dirs_inside(root, &root_str, &segs)?;
     held.pop()
+}
+
+/// Opens a regular file strictly inside `root`, walking all parent directories with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, probing the leaf against symlinks/junctions, and matching
+/// `BY_HANDLE_FILE_INFORMATION` against TOCTOU swaps.
+fn open_child_file(root: &Path, path: &Path) -> Option<File> {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    let root_str = root.to_string_lossy();
+    let rel = grant::descendant_rel(&root_str, &path.to_string_lossy())?;
+    let segs: Vec<&str> = rel.split('\\').collect();
+    let (leaf, parents) = segs.split_last()?;
+    let (mut cur, _held) = walk_dirs_inside(root, &root_str, parents)?;
+    cur.push(leaf);
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&cur)
+        .ok()?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+    unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
+    if tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return None;
+    }
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+        return None;
+    }
+    let real = final_path(&probe)?;
+    grant::descendant_rel(&root_str, &real.to_string_lossy())?;
+    let mut before = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(probe.as_raw_handle()), &mut before) }.ok()?;
+    let file = File::open(&cur).ok()?;
+    let mut after = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut after) }.ok()?;
+    let same = before.dwVolumeSerialNumber == after.dwVolumeSerialNumber
+        && before.nFileIndexHigh == after.nFileIndexHigh
+        && before.nFileIndexLow == after.nFileIndexLow;
+    drop(probe);
+    same.then_some(file)
+}
+
+/// Verifies that `path` is a real non-symlink file or subfolder strictly inside directory
+/// `root`, returning its normalized on-disk path for `Open (Q)` / `Edit (E)`.
+pub(super) fn verify_descendant(root: &Path, path: &Path) -> Option<PathBuf> {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    let root_handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(0x0200_0000)
+        .open(root)
+        .ok()?;
+    if !root_handle.metadata().ok()?.is_dir() {
+        return None;
+    }
+    let real_root = final_path(&root_handle)?;
+    let root_str = real_root.to_string_lossy();
+    let rel = grant::descendant_rel(&root.to_string_lossy(), &path.to_string_lossy())?;
+    let segs: Vec<&str> = rel.split('\\').collect();
+    let (leaf, parents) = segs.split_last()?;
+    let (mut cur, _held) = walk_dirs_inside(&real_root, &root_str, parents)?;
+    cur.push(leaf);
+    let probe = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | 0x0200_0000)
+        .open(&cur)
+        .ok()?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    let size = std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32;
+    unsafe { GetFileInformationByHandleEx(HANDLE(probe.as_raw_handle()), FileAttributeTagInfo, std::ptr::from_mut(&mut tag).cast(), size) }.ok()?;
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag.ReparseTag & NAME_SURROGATE != 0 {
+        return None;
+    }
+    let real = final_path(&probe)?;
+    grant::descendant_rel(&root_str, &real.to_string_lossy())?;
+    Some(real)
 }
 
 /// The picture `link` in document `from` points to, by the link rules, if it still is one.

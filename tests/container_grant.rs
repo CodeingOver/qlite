@@ -189,3 +189,47 @@ fn a_folder_anchor_grants_strict_subfolders_and_refuses_traversal() {
     let given = [Path::new(r"D:\Codec")];
     assert_eq!(anchor_for(&given, FileKind::Folder, Path::new(r"D:\Codec\ATTVBMTT\sub")), Some(0));
 }
+
+#[test]
+fn a_folder_anchor_grants_child_files_and_refuses_traversal() {
+    let root = dir(r"D:\Comics\Araga Kiwi");
+    assert_eq!(
+        grant(FileKind::File, r"D:\Comics\Araga Kiwi\0.jpg", root, false),
+        Grant::OpenChildFile {
+            root: PathBuf::from(r"D:\Comics\Araga Kiwi"),
+            path: PathBuf::from(r"D:\Comics\Araga Kiwi\0.jpg"),
+        }
+    );
+    assert_eq!(
+        grant(FileKind::File, r"d:/comics/araga kiwi/Chap 1/10.jpg", root, false),
+        Grant::OpenChildFile {
+            root: PathBuf::from(r"D:\Comics\Araga Kiwi"),
+            path: PathBuf::from(r"D:\Comics\Araga Kiwi\Chap 1\10.jpg"),
+        }
+    );
+    assert_eq!(
+        grant(FileKind::Any, r"D:\Comics\Araga Kiwi\notes.txt", root, false),
+        Grant::OpenChildFile {
+            root: PathBuf::from(r"D:\Comics\Araga Kiwi"),
+            path: PathBuf::from(r"D:\Comics\Araga Kiwi\notes.txt"),
+        }
+    );
+    for bad in [
+        r"D:\Comics\Araga Kiwi\..\secret.txt",
+        r"D:\Comics\Araga Kiwi\.\0.jpg",
+        r"D:\Comics\Araga KiwiOther\0.jpg",
+        r"D:\Comics\Araga Kiwi\0.jpg:Zone.Identifier",
+        r"C:\Comics\Araga Kiwi\0.jpg",
+        r"D:\Comics\Araga Kiwi",
+    ] {
+        assert_eq!(grant(FileKind::File, bad, root, false), Grant::Refuse(Refusal::NotBeside), "{bad}");
+    }
+    // Drive root folder anchor never grants child files.
+    assert_eq!(grant(FileKind::File, r"C:\secret.txt", dir(r"C:\"), false), Grant::Refuse(Refusal::NoAnchor));
+    // File anchor never grants child files.
+    assert_eq!(grant(FileKind::File, r"D:\Comics\Araga Kiwi\0.jpg", file(r"D:\Comics\readme.txt"), false), Grant::Refuse(Refusal::NotBeside));
+    // Viewer picks the ancestor folder handle for FileKind::File and FileKind::Any requests.
+    let given = [Path::new(r"D:\Comics\Araga Kiwi")];
+    assert_eq!(anchor_for(&given, FileKind::File, Path::new(r"D:\Comics\Araga Kiwi\Chap 1\10.jpg")), Some(0));
+    assert_eq!(anchor_for(&given, FileKind::Any, Path::new(r"D:\Comics\Araga Kiwi\0.jpg")), Some(0));
+}

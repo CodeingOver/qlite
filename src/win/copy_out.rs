@@ -132,12 +132,24 @@ fn shown_by(pid: u32) -> Vec<PathBuf> {
     [Some(s.now.clone()), before].into_iter().flatten().collect()
 }
 
-/// Whether the Viewer process `pid` shows `path` now: this process handed it that file, or
-/// (in a Viewer) opened it. Windows paths compare without regard to case.
-pub(super) fn shows(pid: u32, path: &Path) -> bool {
+/// Whether `pid` is authorized to open/edit `path`:
+/// - `Some(None)` if `path` matches the exact file/folder handed to `pid`,
+/// - `Some(Some(root))` if `path` is a syntactic descendant strictly inside folder `root`
+///   currently shown by `pid` (caller must still verify on disk against symlinks/junctions).
+pub(super) fn authorized_root(pid: u32, path: &Path) -> Option<Option<PathBuf>> {
     let shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
     let lower = |p: &Path| p.as_os_str().to_string_lossy().to_lowercase();
-    shown.iter().any(|s| s.pid == pid && s.alive() && lower(&s.now) == lower(path))
+    let target = lower(path);
+    let target_str = path.to_string_lossy();
+    for s in shown.iter().filter(|s| s.pid == pid && s.alive()) {
+        if lower(&s.now) == target {
+            return Some(None);
+        }
+        if qlite::helper::grant::descendant_rel(&s.now.to_string_lossy(), &target_str).is_some() {
+            return Some(Some(s.now.clone()));
+        }
+    }
+    None
 }
 
 /// The mark for copies out of what `pid` shows (see [`copy_out::mark_for`]). Reads the files'

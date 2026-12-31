@@ -496,6 +496,7 @@ fn every_setting_round_trips_through_its_edit() {
     s.container_only = true;
     s.shield = true;
     s.thumbnails = false;
+    s.folder_grid = true;
     s.tray_icon = false;
     s.always_on_top = false;
     s.close_on_blur = true;
@@ -519,7 +520,7 @@ fn every_change_saves_through_one_door_and_keeps_the_rest() {
     let dir = TempDir::new("settings-change");
     let path = dir.path().join("settings.toml");
     std::fs::write(&path, "# mine\n[types]\npptx = false\n").unwrap();
-    for change in [Change::Window(LEFT), Change::View("pdf", ViewMode::Fit), Change::Theme(Choice::Dark)] {
+    for change in [Change::Window(LEFT), Change::View("pdf", ViewMode::Fit), Change::Theme(Choice::Dark), Change::FolderGrid(true)] {
         let before = std::fs::read_to_string(&path).unwrap();
         save(&path, &change).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), change.apply(&before));
@@ -528,6 +529,7 @@ fn every_change_saves_through_one_door_and_keeps_the_rest() {
     assert_eq!(s.window, Some(LEFT));
     assert_eq!(s.view_mode("pdf"), ViewMode::Fit);
     assert_eq!(s.theme, Choice::Dark);
+    assert!(s.folder_grid);
     assert!(!s.type_enabled("pptx"));
     assert!(std::fs::read_to_string(&path).unwrap().starts_with("# mine\n"));
     // The whole file is swapped in at once; nothing is left beside it.

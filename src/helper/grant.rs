@@ -31,6 +31,9 @@ pub enum Grant {
     /// Open a subfolder strictly inside the folder anchor `root`, refusing symbolic links,
     /// junctions, and any final path that escapes `root`.
     OpenSubfolder { root: PathBuf, path: PathBuf },
+    /// Open a regular file strictly inside the folder anchor `root`, refusing symbolic links,
+    /// junctions, and any final path that escapes `root`.
+    OpenChildFile { root: PathBuf, path: PathBuf },
     /// Open this file beside the anchor, refusing a symbolic link or junction there.
     OpenBeside(PathBuf),
     /// Resolve `link` from the document `from` by the link rules; open it only if the target
@@ -87,6 +90,16 @@ pub fn grant(kind: FileKind, request: &str, anchor: Option<Anchor<'_>>, given_by
         FileKind::File => {
             let Some(anchor) = anchor else { return Grant::Refuse(NoAnchor) };
             let Some((dir, own)) = split(anchor.real) else { return Grant::Refuse(NoAnchor) };
+            if anchor.is_dir {
+                let folder = trim(anchor.real);
+                return match descendant_rel(folder, request) {
+                    Some(rel) => Grant::OpenChildFile {
+                        root: PathBuf::from(folder),
+                        path: PathBuf::from(join(folder, &rel)),
+                    },
+                    None => Grant::Refuse(NotBeside),
+                };
+            }
             // Only the name is taken from the request: the folder is always the anchor's.
             let Some((_, name)) = split(request) else { return Grant::Refuse(NotBeside) };
             if !beside(own, name) {
@@ -197,8 +210,8 @@ pub fn anchor_for(given: &[&Path], kind: FileKind, path: &Path) -> Option<usize>
     let beside = || newest(&|t| parent(t).zip(parent(&path)).is_some_and(|(a, b)| same(&a, &b)));
     let near = match kind {
         FileKind::Folder => inside().or_else(ancestor),
-        FileKind::File => beside(),
-        FileKind::Any => beside().or_else(inside),
+        FileKind::File => beside().or_else(ancestor),
+        FileKind::Any => beside().or_else(inside).or_else(ancestor),
         _ => None,
     };
     itself.or(near).or(given.len().checked_sub(1))
