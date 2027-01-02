@@ -7,6 +7,7 @@
 
 use crate::documents::select::{Kind, Selection, TextLayer};
 use crate::documents::pin_button::PinButton;
+use crate::documents::scrollbar::{self, Scrollbars};
 use crate::documents::shield::{Protection, Shield};
 use crate::documents::show_all::{self, ShowAllBar};
 use crate::documents::title_bar::{Button, Caption, Content, TitleBar};
@@ -26,6 +27,7 @@ enum Over {
     Open,
     Edit,
     ShowAll(show_all::Hit),
+    Scrollbar(scrollbar::Axis),
 }
 
 /// What the window shows the mouse as over a point of the Preview.
@@ -122,6 +124,10 @@ pub struct Preview {
     /// "Show all" was chosen: the window opens the file again with every part (see
     /// [`take_show_all`](Preview::take_show_all)).
     wants_all: bool,
+    /// Overlay vertical and horizontal scrollbars as last drawn.
+    scrollbars: Scrollbars,
+    /// Active drag on a scrollbar thumb.
+    scroll_drag: Option<scrollbar::Drag>,
     /// Which button the mouse is over, lit while it is.
     hover: Over,
     /// The last press was on the toggle or the Pin button: a drag from there selects nothing.
@@ -171,6 +177,8 @@ impl Preview {
             show_all: ShowAllBar::default(),
             asking_all: false,
             wants_all: false,
+            scrollbars: Scrollbars::default(),
+            scroll_drag: None,
             hover: Over::Nothing,
             pressed_toggle: false,
             page_wheel: false,
@@ -205,6 +213,7 @@ impl Preview {
         self.strip.clear();
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         self.asking_all = false;
         self.wants_all = false;
@@ -221,6 +230,7 @@ impl Preview {
         self.doc = doc;
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         self.asking_all = false;
         self.wants_all = false;
@@ -340,6 +350,7 @@ impl Preview {
         self.strip.clear();
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         true
     }
@@ -352,6 +363,7 @@ impl Preview {
         self.strip.clear();
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         true
     }
@@ -364,6 +376,7 @@ impl Preview {
         self.vp = self.vp.scrolled(0, 0);
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         true
     }
@@ -374,6 +387,7 @@ impl Preview {
         self.vp = self.vp.scrolled(0, 0);
         self.selection.clear();
         self.pan = None;
+        self.scroll_drag = None;
         self.text_lines = None;
         Some(on)
     }
@@ -468,7 +482,7 @@ impl Preview {
         self.pin.is_some() && (self.pin_button.hit(x, y) || self.bar_hit(x, y) == Some(Button::Pin))
     }
 
-    /// True if window point (`x`, `y`) is on a button drawn over the content.
+    /// True if window point (`x`, `y`) is on a button or scrollbar drawn over the content.
     fn over_button(&self, x: i32, y: i32) -> bool {
         self.over_toggle(x, y)
             || self.over_pin(x, y)
@@ -477,10 +491,11 @@ impl Preview {
             || self.over_edit(x, y)
             || self.strip.on_strip(x, y)
             || self.show_all.hit(x, y).is_some()
+            || self.scrollbars.hit(x, y).is_some()
     }
 
     /// The mouse moved to (`x`, `y`) with no button down (or left the window: pass -1, -1).
-    /// True when the toggle or the Pin button lights up or dims (the window repaints).
+    /// True when the toggle, a button or a scrollbar lights up or dims (the window repaints).
     pub fn hover(&mut self, x: i32, y: i32) -> bool {
         let over = if self.over_toggle(x, y) {
             Over::Toggle
@@ -494,6 +509,8 @@ impl Preview {
             Over::Edit
         } else if let Some(hit) = self.show_all.hit(x, y) {
             Over::ShowAll(hit)
+        } else if let Some(hit) = self.scrollbars.hit(x, y) {
+            Over::Scrollbar(hit.axis)
         } else {
             Over::Nothing
         };
@@ -642,6 +659,9 @@ impl Preview {
         if self.tabs.hit(x, y).is_some() || self.tabs.below(y) {
             return self.click(x, y, measure);
         }
+        if self.press_scrollbar(x, y) {
+            return true;
+        }
         if self.click_with(x, y, false, extend, measure) {
             self.selection.clear();
             return true;
@@ -655,11 +675,34 @@ impl Preview {
         self.selection.press(self.doc.as_mut(), &self.vp, x, y, extend, measure)
     }
 
+    fn press_scrollbar(&mut self, x: i32, y: i32) -> bool {
+        let Some((jumped, drag)) = self.scrollbars.press(x, y, self.vp.scroll_x, self.vp.scroll_y) else {
+            return false;
+        };
+        self.pressed_toggle = false;
+        self.pan = None;
+        if let Some(scroll) = jumped {
+            self.apply_scroll(drag.axis, scroll);
+        }
+        self.scroll_drag = Some(drag);
+        true
+    }
+
+    fn apply_scroll(&mut self, axis: scrollbar::Axis, scroll: i32) -> bool {
+        let next = match axis {
+            scrollbar::Axis::Vertical => self.vp.scrolled(self.vp.scroll_x, scroll),
+            scrollbar::Axis::Horizontal => self.vp.scrolled(scroll, self.vp.scroll_y),
+        }
+        .clamped(self.extent);
+        std::mem::replace(&mut self.vp, next) != next
+    }
+
     /// A middle-button press at client point (`x`, `y`), or a left press where
     /// [`pans_from`](Self::pans_from): the drag that follows moves the content with the mouse,
     /// once it is past the drag threshold. Ends with [`release`](Self::release).
     pub fn pan_press(&mut self, x: i32, y: i32) {
         self.pressed_toggle = false;
+        self.scroll_drag = None;
         self.pan = Some(Pan { from: (x, y), scroll: (self.vp.scroll_x, self.vp.scroll_y), moving: false });
     }
 
@@ -677,15 +720,26 @@ impl Preview {
         false
     }
 
-    /// The button went up (or the window lost the mouse): ends a pan.
+    /// The button went up (or the window lost the mouse): ends a pan or scrollbar drag.
     pub fn release(&mut self) {
         self.pan = None;
+        self.scroll_drag = None;
     }
 
     /// True while a press is moving the content, not selecting (the window does not scroll at
     /// the edges then).
     pub fn panning(&self) -> bool {
         self.pan.is_some()
+    }
+
+    /// True while dragging an overlay scrollbar thumb.
+    pub fn scrolling(&self) -> bool {
+        self.scroll_drag.is_some()
+    }
+
+    /// The overlay scrollbars as last laid out, for diagnostics and tests.
+    pub fn scrollbars(&self) -> Scrollbars {
+        self.scrollbars
     }
 
     /// True if a left press at (`x`, `y`) would move the content: on a page or picture (the
@@ -731,7 +785,9 @@ impl Preview {
 
     /// What the mouse looks like at window point (`x`, `y`), `ctrl` held or not.
     pub fn pointer(&mut self, x: i32, y: i32, ctrl: bool, measure: &dyn Measure) -> Pointer {
-        if self.pan.is_some() {
+        if self.scroll_drag.is_some() {
+            Pointer::Arrow
+        } else if self.pan.is_some() {
             Pointer::Grab
         } else if self.over_button(x, y) || self.doc.clickable_at(&self.vp, measure, x, y) {
             Pointer::Arrow
@@ -760,9 +816,13 @@ impl Preview {
     }
 
     /// The mouse moved to client point (`x`, `y`) with the button down, maybe outside the
-    /// window: during a pan the content follows it; otherwise the selection does, kept inside
-    /// the window and above the tab strip. True when the window repaints.
+    /// window: during a pan or scrollbar drag the content follows it; otherwise the selection
+    /// does, kept inside the window and above the tab strip. True when the window repaints.
     pub fn drag(&mut self, x: i32, y: i32, measure: &dyn Measure) -> bool {
+        if let Some(drag) = self.scroll_drag {
+            let (axis, next) = drag.scroll_at(x, y);
+            return self.apply_scroll(axis, next);
+        }
         if self.pan.is_some() {
             return self.pan_to(x, y);
         }
@@ -804,6 +864,9 @@ impl Preview {
         if self.over_pin(x, y) || self.over_shield(x, y) || self.show_all.hit(x, y).is_some() {
             return false;
         }
+        if let Some((jumped, drag)) = self.scrollbars.press(x, y, self.vp.scroll_x, self.vp.scroll_y) {
+            return jumped.is_some_and(|scroll| self.apply_scroll(drag.axis, scroll));
+        }
         self.selection.double_click(self.doc.as_mut(), &self.vp, x, y, measure)
     }
 
@@ -826,7 +889,7 @@ impl Preview {
     /// Scrolls by `dy` pixels, kept inside the content: a drag past the window's edge.
     /// The window repaints.
     pub fn scroll_by(&mut self, dy: i32) {
-        if self.pressed_toggle {
+        if self.pressed_toggle || self.scroll_drag.is_some() {
             return;
         }
         self.vp = self.vp.scrolled(self.vp.scroll_x, self.vp.scroll_y.saturating_add(dy)).clamped(self.extent);
@@ -905,18 +968,27 @@ impl Preview {
             Some(_) if caption.is_none() => Shield::place(&self.vp, self.pin_button.left().or(self.toggle.left())),
             _ => Shield::default(),
         };
+        let bottom = self.tabs.tab_rect(0).map_or(self.vp.height, |r| r.y.min(self.vp.height));
+        let top_right_busy = !self.toggle.is_empty() || !self.pin_button.is_empty() || !self.shield.is_empty();
+        self.scrollbars = Scrollbars::place(&self.vp, self.extent, top_right_busy, bottom);
         self.show_all = match self.doc.show_all() {
             Some(cost) => {
-                // Above a workbook's sheet tabs.
-                let bottom = self.tabs.tab_rect(0).map_or(self.vp.height, |r| r.y.min(self.vp.height));
+                // Above a workbook's sheet tabs and any horizontal scrollbar.
+                let show_all_bottom = bottom - self.scrollbars.horizontal_height();
                 let hover = match self.hover {
                     Over::ShowAll(hit) => Some(hit),
                     _ => None,
                 };
-                ShowAllBar::draw(&mut frame, &self.vp, bottom, cost, self.asking_all, hover, measure)
+                ShowAllBar::draw(&mut frame, &self.vp, show_all_bottom, cost, self.asking_all, hover, measure)
             }
             None => ShowAllBar::default(),
         };
+        let sb_hover = match self.hover {
+            Over::Scrollbar(axis) => Some(axis),
+            _ => None,
+        };
+        let sb_drag = self.scroll_drag.map(|d| d.axis);
+        self.scrollbars.draw(&mut frame, &self.vp, sb_hover, sb_drag);
         // Drawn last, so its hint lies over the toggle too.
         self.pin_button.draw(&mut frame, &self.vp, self.pin == Some(true), self.hover == Over::Pin, measure);
         if let Some(p) = &self.protection {

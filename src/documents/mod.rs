@@ -83,6 +83,7 @@ pub mod raw;
 pub mod rich;
 pub mod rtf;
 pub mod row_index;
+pub mod scrollbar;
 pub mod select;
 pub mod show_all;
 pub mod sheet;

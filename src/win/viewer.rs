@@ -1339,7 +1339,7 @@ fn drag(hwnd: HWND, x: i32, y: i32) {
             let mut s = s.borrow_mut();
             let Some(v) = s.as_mut() else { return (false, false) };
             let p = v.shown.preview_mut();
-            let scrolls = over != 0 && !p.panning() && p.selects() != Kind::Nothing;
+            let scrolls = over != 0 && !p.panning() && !p.scrolling() && p.selects() != Kind::Nothing;
             if scrolls {
                 v.shown.preview_mut().scroll_by(over.clamp(-200, 200));
             }
@@ -1614,13 +1614,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let _ = ReleaseCapture();
                 LRESULT(0)
             }
-            // The button went up, or something else took the mouse: a pan ends either way.
+            // The button went up, or something else took the mouse: a pan or scrollbar drag ends either way.
             WM_CAPTURECHANGED => {
-                STATE.with(|s| {
-                    if let Some(v) = s.borrow_mut().as_mut() {
+                let was_scrolling = STATE.with(|s| {
+                    s.borrow_mut().as_mut().is_some_and(|v| {
+                        let active = v.shown.preview().scrolling();
                         v.shown.preview_mut().release();
-                    }
+                        active
+                    })
                 });
+                if was_scrolling {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 save_volume_change();
                 set_pointer(hwnd);
                 LRESULT(0)

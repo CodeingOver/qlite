@@ -627,3 +627,92 @@ mod pin_button {
         assert!(!p.double_click(1000 - 12, 12, &FixedMeasure));
     }
 }
+
+/// Overlay vertical and horizontal scrollbars: shown only on overflowing axes, drag without
+/// selecting or panning, stay clear of sheet tabs and top-right buttons.
+mod scrollbars {
+    use super::*;
+    use qlite::preview::Pointer;
+
+    #[test]
+    fn scrollbars_appear_only_when_content_overflows() {
+        let mut fits = Preview::new(Fake::plain(400, 300).0);
+        paint(&mut fits);
+        assert!(!fits.scrollbars().has_vertical());
+        assert!(!fits.scrollbars().has_horizontal());
+
+        let mut tall = Preview::new(Fake::plain(400, 2000).0);
+        paint(&mut tall);
+        assert!(tall.scrollbars().has_vertical());
+        assert!(!tall.scrollbars().has_horizontal());
+
+        let mut wide = Preview::new(Fake::plain(2000, 300).0);
+        paint(&mut wide);
+        assert!(!wide.scrollbars().has_vertical());
+        assert!(wide.scrollbars().has_horizontal());
+
+        let mut both = Preview::new(Fake::plain(2000, 2000).0);
+        paint(&mut both);
+        assert!(both.scrollbars().has_vertical());
+        assert!(both.scrollbars().has_horizontal());
+    }
+
+    #[test]
+    fn dragging_thumbs_and_clicking_tracks_scroll_both_axes_without_selecting() {
+        let mut p = Preview::new(Fake::plain(2400, 3300).0);
+        paint(&mut p);
+
+        // Vertical thumb drag.
+        let vt = p.scrollbars().vertical_thumb().unwrap();
+        let vx = vt.x + vt.w / 2;
+        let vy = vt.y + vt.h / 2;
+        assert_eq!(p.pointer(vx, vy, false, &FixedMeasure), Pointer::Arrow);
+        assert!(p.hover(vx, vy), "entering scrollbar lights it");
+        assert!(!p.hover(vx, vy + 1), "still over vertical scrollbar");
+        assert!(p.press(vx, vy, false, &FixedMeasure));
+        assert!(p.scrolling() && !p.panning());
+        assert_eq!(p.viewport().scroll_y, 0, "grabbing thumb does not jump");
+        assert!(p.drag(vx - 100, 1000, &FixedMeasure), "horizontal drift outside bar still drags");
+        assert_eq!(p.viewport().scroll_y, 3300 - 300, "clamped to max scroll_y");
+        p.release();
+        assert!(!p.scrolling());
+
+        // Clicking top of vertical track jumps back near 0.
+        paint(&mut p);
+        assert!(p.press(vx, 8, false, &FixedMeasure));
+        assert!(p.viewport().scroll_y < 200, "jumped near top: {}", p.viewport().scroll_y);
+        p.release();
+
+        // Horizontal thumb drag.
+        paint(&mut p);
+        let ht = p.scrollbars().horizontal_thumb().unwrap();
+        let hx = ht.x + ht.w / 2;
+        let hy = ht.y + ht.h / 2;
+        assert!(p.press(hx, hy, false, &FixedMeasure));
+        assert!(p.scrolling());
+        assert!(p.drag(1000, hy - 80, &FixedMeasure));
+        assert_eq!(p.viewport().scroll_x, 2400 - 400, "clamped to max scroll_x");
+        p.release();
+        assert_eq!(p.copy(&FixedMeasure), None, "scrollbar never creates a text selection");
+
+        // Double-click on horizontal track jumps and never leaves scrolling() stuck.
+        paint(&mut p);
+        assert!(p.double_click(20, hy, &FixedMeasure));
+        assert!(!p.scrolling());
+        assert!(p.viewport().scroll_x < 200);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_sits_above_sheet_tabs() {
+        let mut p = Preview::new(Fake::with_tabs(2000, 3000, 3).0);
+        paint(&mut p);
+        let (_, tab_y) = tab_point(1);
+        let ht = p.scrollbars().horizontal_thumb().unwrap();
+        assert!(ht.bottom() < tab_y, "horizontal bar {:?} must stay above tabs (y={tab_y})", ht);
+        // Clicking the sheet tab still switches tabs instead of hitting the scrollbar.
+        let (tab_x, _) = tab_point(1);
+        assert!(p.press(tab_x, tab_y, false, &FixedMeasure));
+        assert_eq!(p.document().active_tab(), 1);
+        assert!(!p.scrolling());
+    }
+}
